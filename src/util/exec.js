@@ -30,7 +30,7 @@ export function exec(file, args = [], options = {}) {
     execFile(
       file,
       args,
-      { cwd, encoding, windowsVerbatim, maxBuffer, windowsHide: true },
+      { cwd, encoding, windowsVerbatim, maxBuffer, windowsHide: true, timeout: timeoutMs },
       (err, stdout, stderr) => {
         if (!err) {
           resolve({ ok: true, code: 0, stdout: stdout ?? '', stderr: stderr ?? '', error: null });
@@ -43,7 +43,8 @@ export function exec(file, args = [], options = {}) {
             code: null,
             stdout: stdout ?? '',
             stderr: stderr ?? '',
-            error: `命令超时（${timeoutMs}ms）：${file} ${args.join(' ')}`,
+            // 不拼 args：版本/更新命令的参数里可能带 token，错误信息会进日志和 API
+            error: `命令超时（${timeoutMs}ms）：${file}`,
           });
           return;
         }

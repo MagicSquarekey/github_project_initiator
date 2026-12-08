@@ -30,5 +30,8 @@ shell.CurrentDirectory = root
 shell.Run "cmd /c """ & root & "\stop.bat""", 0, True
 
 ' 0 = hidden window, False = do not wait (services keep running)
-shell.Run "cmd /c cd /d """ & backendDir & """ && """ & pythonExe & """ main.py", 0, False
+' ATH_MANAGED=1 marks the process as manager-owned. backend/main.py warns when
+' it is absent, because a backend started from a ZCode/terminal session dies
+' together with that session (2026-11-19 incident).
+shell.Run "cmd /c set ATH_MANAGED=1&& cd /d """ & backendDir & """ && """ & pythonExe & """ main.py", 0, False
 shell.Run "cmd /c cd /d """ & frontendDir & """ && npm run dev", 0, False
