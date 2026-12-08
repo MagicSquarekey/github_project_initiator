@@ -17,6 +17,7 @@ import * as selfApi from './api/self.js';
 import { scanForProjects } from './api/scan.js';
 import { inspectDirectory } from './api/inspect.js';
 import { browseDirectories } from './api/browse.js';
+import { handleMcpHttp } from './mcp-http.js';
 import { logger } from './util/logger.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -43,6 +44,13 @@ export function createServer() {
     }
 
     try {
+      // —— MCP（Streamable HTTP）——
+      // 与 API 并列，但单独一层：编辑器 / MCP SDK 直接 POST JSON-RPC 到 /mcp。
+      if (pathname === '/mcp') {
+        await handleMcpHttp(req, res);
+        return;
+      }
+
       // —— API 路由 ——
       if (pathname.startsWith('/api/')) {
         await handleApi(req, res, pathname, url);
@@ -248,7 +256,12 @@ async function handleApi(req, res, pathname, url) {
  */
 function setCors(req, res) {
   res.setHeader('Access-Control-Allow-Methods', 'GET,POST,DELETE,OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  // MCP 客户端会带 Accept / MCP-Protocol-Version / Mcp-Session-Id；
+  // 管理器无鉴权，CORS 仍然只放行本机来源。
+  res.setHeader(
+    'Access-Control-Allow-Headers',
+    'Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version',
+  );
 
   const origin = req.headers.origin;
   if (!origin) return; // 同源请求 / curl 不需要 CORS

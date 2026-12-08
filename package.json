@@ -11,6 +11,7 @@
   "scripts": {
     "start": "node src/index.js",
     "dev": "node --watch src/index.js",
+    "mcp": "node src/mcp.js",
     "test": "node scripts/test.mjs",
     "check": "node scripts/check-secrets.mjs",
     "readme": "node scripts/gen-readmes.mjs"
