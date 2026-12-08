@@ -20,8 +20,8 @@
 
 import { spawnLineReader } from '../util/exec.js';
 import { createProjectLogger } from '../util/logger.js';
-import { isPortOpen, isPidAlive } from './probe.js';
-import { pidsOnPorts, pidsByImageName, killPids } from './platform.js';
+import { isPortListening, isPidAlive, primaryPortOf, portOwnership, pidOwnership } from './probe.js';
+import { pidsOnPort, pidsByImageName, killPids } from './platform.js';
 
 /** 每个项目的运行期内存状态（不落盘，重启管理器即清空） */
 const runtime = new Map();
@@ -146,7 +146,7 @@ function companionName(c) {
 async function waitForPort(port, timeoutMs, aborted) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    if (await isPortOpen(port)) return true;
+    if (await isPortListening(port)) return true;
     if (aborted?.()) return false;
     if (Date.now() >= deadline) return false;
     await sleep(500);
@@ -172,7 +172,7 @@ async function ensureCompanions(project, companions, projectLog) {
   for (const c of companions) {
     const name = companionName(c);
 
-    if (Number.isInteger(c.port) && (await isPortOpen(c.port))) {
+    if (Number.isInteger(c.port) && (await isPortListening(c.port))) {
       projectLog.write(`[companion:${name}] 端口 ${c.port} 已在监听，跳过启动`);
       skipped.push(name);
       continue;
@@ -260,6 +260,31 @@ function companionSummary(base, ensured) {
 }
 
 /**
+ * 把端口上的外部进程格式化成一行提示。
+ *
+ * @param {{ pid: number, commandLine?: string|null }} item
+ * @returns {string}
+ */
+function describeProcess(item) {
+  const cmd = typeof item.commandLine === 'string' ? item.commandLine.replace(/\s+/g, ' ').trim() : '';
+  if (!cmd) return `PID ${item.pid}`;
+  return `PID ${item.pid}（${cmd.length > 140 ? `${cmd.slice(0, 140)}…` : cmd}）`;
+}
+
+/**
+ * 把"命令行读不到、身份未知"的进程格式化成一行提示。
+ *
+ * 必须和 describeProcess 区分开：这类进程既不能写成"外部进程"，
+ * 也不能被杀——身份尚未确认。
+ *
+ * @param {{ pid: number }} item
+ * @returns {string}
+ */
+function describeUnknown(item) {
+  return `PID ${item.pid}（命令行不可读）`;
+}
+
+/**
  * 启动一个项目。
  *
  * @param {any} project registry 条目
@@ -280,25 +305,65 @@ export async function startProject(project) {
   const projectLog = createProjectLogger(project.id);
   const companions = companionsOf(project);
   const ports = portsOf(project);
+  const primary = primaryPortOf(project);
 
   // 主服务已在运行：不重复拉起，只补齐缺失的伴随服务。
   // 这是"共同启停"的关键路径——主服务在、bot 掉线时点一次启动就能补齐。
-  const mainOpen = await firstOpenPort(ports);
-  if (mainOpen) {
+  //
+  // 2026-11-19 修正：只看主端口 project.port，不再用 ports 里任意一个。
+  // AutoTestHub 的 ports=[8686,5173]，后端死了但前端 Vite 还在 5173 时，
+  // 旧逻辑会返回"已在运行（端口 5173）"，导致点启动永远不拉后端。
+  let alreadyOpenPort = null;
+  /** 主端口在监听但命令行读不到时，把告警带进返回消息，避免"静默跳过启动" */
+  let unverifiedNote = '';
+  if (primary) {
+    const own = await portOwnership(project, primary);
+    // 只有"确认外部"才拒绝启动。命令行读不到（unverified）时不能把运行中的
+    // 项目当成外部占用——否则用户点启动永远被挡，项目再也拉不起来。
+    if (own.open && !own.owned && own.foreign.length > 0 && own.unverified.length === 0) {
+      const detail = own.foreign.map(describeProcess).join('；') || `PID ${own.pids.join(', ')}`;
+      rt.phase = 'idle';
+      rt.lastError = `主端口 ${primary} 被其他进程占用`;
+      projectLog.write(`[error] 主端口 ${primary} 被非本项目进程占用：${detail}；已拒绝启动`);
+      return {
+        ok: false,
+        message: `主端口 ${primary} 被其他进程占用：${detail}。已拒绝启动，避免误杀/端口冲突。`,
+      };
+    }
+    if (own.open && !own.owned && own.unverified.length > 0) {
+      // 无法核对身份：按"已在运行"处理，避免重复拉起造成端口冲突。
+      unverifiedNote = `；主端口 ${primary} 上的进程命令行不可读，无法核对身份，已按已在运行处理`;
+      projectLog.write(
+        `[warn] 主端口 ${primary} 已在监听，但无法读取占用进程命令行，无法核对身份；按已在运行处理`,
+      );
+    } else if (own.open && own.pids.length === 0) {
+      // 端口在监听但 netstat/ss 没拿到 PID：可能查询失败或权限不足。
+      // 仍按"已在运行"处理（避免 bind 冲突），但要在返回消息里说清楚。
+      unverifiedNote = `；主端口 ${primary} 在监听，但无法定位占用进程（netstat/ss 查询失败或权限不足），已按已在运行处理`;
+      projectLog.write(
+        `[warn] 主端口 ${primary} 在监听，但无法定位占用进程；按已在运行处理`,
+      );
+    }
+    if (own.open) alreadyOpenPort = primary;
+  } else {
+    alreadyOpenPort = await firstOpenPort(ports);
+  }
+
+  if (alreadyOpenPort) {
     const ensured = await ensureCompanions(project, companions, projectLog);
     rt.phase = 'running';
     if (!ensured.ok) {
       rt.lastError = ensured.message;
       return {
         ok: false,
-        message: `主服务已在运行（端口 ${mainOpen}），但${ensured.message}`,
+        message: `主服务已在运行（端口 ${alreadyOpenPort}）${unverifiedNote}，但${ensured.message}`,
         pid: rt.pid,
       };
     }
     rt.lastError = null;
     return {
       ok: true,
-      message: companionSummary(`已在运行（端口 ${mainOpen}）`, ensured),
+      message: companionSummary(`已在运行（端口 ${alreadyOpenPort}）${unverifiedNote}`, ensured),
       pid: rt.pid,
     };
   }
@@ -373,7 +438,14 @@ export async function startProject(project) {
       readyHow = '日志匹配就绪';
       break;
     }
-    if (ports.length > 0) {
+    if (primary) {
+      // 声明了主端口的项目必须等主端口就绪：不能用前端/伴随端口替代
+      if (await isPortListening(primary)) {
+        projectLog.write(`[info] 主端口 ${primary} 已就绪，判定为启动成功`);
+        readyHow = `主端口 ${primary} 就绪`;
+        break;
+      }
+    } else if (ports.length > 0) {
       const openPort = await firstOpenPort(ports);
       if (openPort) {
         projectLog.write(`[info] 端口 ${openPort} 已就绪，判定为启动成功`);
@@ -459,23 +531,115 @@ export async function stopProject(project) {
   try {
     /** @type {number[]} */
     let targets = [];
+    /** @type {Array<{ port: number, pid: number, commandLine?: string|null }>} */
+    const skippedForeign = [];
+    /** @type {Array<{ port: number, pid: number }>} */
+    const unverified = [];
 
     if (strategy === 'port') {
-      // 覆盖主服务、子服务、伴随服务与 stop 声明的全部端口
+      // 覆盖主服务、子服务、伴随服务与 stop 声明的全部端口。
+      //
+      // 2026-11-19 修正：先核对端口占用者是不是本项目。只看端口会误杀：
+      // Remotion 渲染也在 3000 端口，githubPopularProjects 的停止按钮
+      // 会把正在渲染视频的进程直接 taskkill 掉。配置了 stop.match /
+      // imageName 的项目才做身份核对；未配置的老项目保持原行为。
+      //
+      // 2026-12-08 修正：命令行读不到时不能再当成"确认外部"（旧实现会误拒停止），
+      // 单独归入 unverified，不杀也不拒绝成外部进程。
       const ports = stopPortsOf(project);
-      targets = await pidsOnPorts(ports);
+      for (const port of ports) {
+        for (const pid of await pidsOnPort(port)) {
+          const own = await pidOwnership(project, pid, { fresh: true });
+          if (own.owned) {
+            targets.push(pid);
+          } else if (own.verified && isPidAlive(pid)) {
+            skippedForeign.push({ port, pid, commandLine: own.commandLine });
+          } else if (!own.verified && isPidAlive(pid)) {
+            // 命令行读不到，但进程还活着：无法确认，不杀。
+            // 进程已退出（netstat 与命令行查询之间退出）不算"无法确认"，
+            // 否则一次正常退出会让停止报"身份未知"。
+            unverified.push({ port, pid });
+          }
+        }
+      }
+      targets = [...new Set(targets)];
 
       // 端口只能定位到真正监听的服务进程；有些项目还有一层包装器/伴随进程
       // （如 OpenViking 的 openviking-server.exe 和 vikingbot.exe），
       // 它们会锁住 exe，导致 pip/覆盖更新失败。这里一并回收。
+      //
+      // 但镜像名回收不能绕过端口归属判定：已经在上面被判定为"确认外部"或
+      // "无法确认"的 PID，不允许因为同名再被拉回 targets（否则会误杀，
+      // 且成功消息还会写"已跳过"，自相矛盾）。
+      const classifiedPids = new Set([
+        ...skippedForeign.map((item) => item.pid),
+        ...unverified.map((item) => item.pid),
+      ]);
       const extraImages = [
         ...(project.stop?.imageName ? [project.stop.imageName] : []),
         ...(Array.isArray(project.stop?.imageNames) ? project.stop.imageNames : []),
       ];
       for (const image of extraImages) {
-        targets.push(...(await pidsByImageName(image)));
+        for (const pid of await pidsByImageName(image)) {
+          if (classifiedPids.has(pid)) continue;
+          targets.push(pid);
+        }
       }
       targets = [...new Set(targets)];
+
+      if (skippedForeign.length > 0) {
+        const detail = skippedForeign.map((item) => `${describeProcess(item)}@${item.port}`).join('；');
+        projectLog.write(`[warn] 端口被非本项目进程占用，已跳过：${detail}`);
+      }
+      if (unverified.length > 0) {
+        const detail = unverified.map((item) => `PID ${item.pid}@${item.port}`).join('；');
+        projectLog.write(`[warn] 无法读取进程命令行，已跳过：${detail}`);
+      }
+
+      if (targets.length === 0) {
+        const foreignDetail = skippedForeign
+          .map((item) => `${describeProcess(item)}@${item.port}`)
+          .join('；');
+        const unknownDetail = unverified
+          .map((item) => `${describeUnknown(item)}@${item.port}`)
+          .join('；');
+
+        // 只有确认外部：保持原有"已拒绝停止"
+        if (skippedForeign.length > 0 && unverified.length === 0) {
+          rt.phase = 'idle';
+          rt.pid = null;
+          rt.lastError = '端口被其他进程占用';
+          return {
+            ok: false,
+            message: `已拒绝停止：端口上的进程不属于 ${project.name}（${foreignDetail}），未杀死任何进程。`,
+            killedPids: [],
+          };
+        }
+
+        // 只有无法确认：明确告诉用户是"读不到命令行"，不要伪装成外部进程
+        if (unverified.length > 0 && skippedForeign.length === 0) {
+          rt.phase = 'idle';
+          rt.pid = null;
+          rt.lastError = '无法确认端口占用进程的身份';
+          return {
+            ok: false,
+            message: `无法确认端口上的进程是否属于 ${project.name}（${unknownDetail}），为避免误杀未执行停止，请稍后重试。`,
+            killedPids: [],
+          };
+        }
+
+        // 两类都有：分别说明，同样不杀任何进程
+        if (skippedForeign.length > 0 && unverified.length > 0) {
+          rt.phase = 'idle';
+          rt.pid = null;
+          rt.lastError = '端口上有外部进程，且有进程身份无法确认';
+          return {
+            ok: false,
+            message: `未执行停止：${foreignDetail} 不属于 ${project.name}；另有 ${unknownDetail} 无法确认身份。为避免误杀，未杀死任何进程，请稍后重试。`,
+            killedPids: [],
+          };
+        }
+      }
     } else if (strategy === 'procname') {
       targets = await pidsByImageName(project.stop.imageName);
     } else if (strategy === 'command') {
@@ -497,8 +661,27 @@ export async function stopProject(project) {
     }
 
     if (targets.length === 0) {
+      // 端口策略下没定位到任何 PID：可能是真的没在运行，也可能是 netstat/ss
+      // 查询失败。用监听表/TCP 再确认一次，避免把"查不到 PID"报成"已停止"——
+      // 更新流程会据此跳过停止，直接在运行中的服务上覆盖文件。
+      if (strategy === 'port') {
+        const stillListening = [];
+        for (const port of stopPortsOf(project)) {
+          if (await isPortListening(port, { fresh: true })) stillListening.push(port);
+        }
+        if (stillListening.length > 0) {
+          rt.phase = 'idle';
+          rt.lastError = '端口仍在监听，但无法定位占用进程';
+          return {
+            ok: false,
+            message: `停止失败：端口 ${stillListening.join(', ')} 仍在监听，但无法定位占用进程（netstat/ss 查询失败或权限不足）。`,
+            killedPids: [],
+          };
+        }
+      }
       rt.phase = 'idle';
       rt.pid = null;
+      rt.lastError = null;
       return { ok: true, message: '未发现运行中的进程', killedPids: [] };
     }
 
@@ -534,10 +717,46 @@ export async function stopProject(project) {
       }
     }
 
+    // 杀完再复核一次端口策略的全部 stop 端口：只要有端口还在监听，
+    // 就不能报"已停止"。update 只检查 r.ok，假成功会让它在仍运行的服务上
+    // 覆盖文件；多端口项目里"端口 A 杀掉、端口 B 查询失败"也会被这次复核拦住。
+    // 进程退出到内核释放监听 socket 有毫秒级延迟，给最多 1 秒的宽限再下结论。
+    if (strategy === 'port') {
+      let stillListening = [];
+      for (let attempt = 0; attempt < 5; attempt++) {
+        stillListening = [];
+        for (const port of stopPortsOf(project)) {
+          if (await isPortListening(port, { fresh: true })) stillListening.push(port);
+        }
+        if (stillListening.length === 0) break;
+        if (attempt < 4) await sleep(200);
+      }
+      if (stillListening.length > 0) {
+        rt.phase = 'idle';
+        rt.lastError = `端口仍在监听：${stillListening.join(', ')}`;
+        return {
+          ok: false,
+          message: `停止未完成：端口 ${stillListening.join(', ')} 仍在监听（可能被外部进程占用、命令行不可读或新进程重新占用），已中止后续更新。`,
+          killedPids: targets,
+        };
+      }
+    }
+
     rt.phase = 'idle';
     rt.pid = null;
     rt.startedAt = null;
-    return { ok: true, message: `已停止（PID ${targets.join(', ')}）`, killedPids: targets };
+    rt.lastError = null;
+    const skippedNote = skippedForeign.length
+      ? `；已跳过非本项目进程：${skippedForeign.map((item) => `${describeProcess(item)}@${item.port}`).join('；')}`
+      : '';
+    const unverifiedNote = unverified.length
+      ? `；以下进程命令行不可读、身份无法确认，已跳过：${unverified.map((item) => `${describeUnknown(item)}@${item.port}`).join('；')}`
+      : '';
+    return {
+      ok: true,
+      message: `已停止（PID ${targets.join(', ')}）${skippedNote}${unverifiedNote}`,
+      killedPids: targets,
+    };
   } catch (err) {
     rt.phase = 'idle';
     rt.lastError = err.message;
@@ -565,7 +784,7 @@ export async function restartProject(project) {
     for (const port of ports) {
       let released = false;
       for (let i = 0; i < 20; i++) {
-        if (!(await isPortOpen(port))) {
+        if (!(await isPortListening(port))) {
           released = true;
           break;
         }
@@ -591,7 +810,7 @@ export async function restartProject(project) {
  */
 async function firstOpenPort(ports) {
   for (const port of ports) {
-    if (await isPortOpen(port)) return port;
+    if (await isPortListening(port)) return port;
   }
   return null;
 }

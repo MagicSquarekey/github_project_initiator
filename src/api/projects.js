@@ -261,6 +261,10 @@ export async function describeProject(project, options = {}) {
     running: probe.running,
     runningVia: probe.via,
     openPorts,
+    // 主端口被外部进程占用的明细（端口/PID/命令行），用于排障
+    foreignPorts: probe.foreignPorts ?? [],
+    // 主端口上有进程但命令行读不到、身份无法确认的明细（端口/PID），用于排障
+    unverifiedPorts: probe.unverifiedPorts ?? [],
     pids: probe.pids ?? [],
     phase: rt.phase,
     lastError: rt.lastError,

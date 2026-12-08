@@ -13,8 +13,10 @@
  *   darwin  lsof -i / ps / pkill / kill           完整支持
  */
 
+import fs from 'node:fs';
 import os from 'node:os';
-import { exec } from '../util/exec.js';
+import { exec, execPowershell } from '../util/exec.js';
+import { logger } from '../util/logger.js';
 
 /** @typedef {'win32'|'linux'|'darwin'|'unsupported'} Platform */
 
@@ -128,27 +130,142 @@ export async function pidsOnPort(port) {
   const platform = currentPlatform();
 
   if (platform === 'win32') {
-    const r = await exec('netstat', ['-ano']);
+    const r = await exec('netstat', ['-ano'], { timeoutMs: 6000 });
     return r.ok ? parseNetstatPids(r.stdout, port) : [];
   }
 
   if (platform === 'linux') {
-    const r = await exec('ss', ['-ltnp']);
+    const r = await exec('ss', ['-ltnp'], { timeoutMs: 6000 });
     // ss 拿不到（老版本内核或未装 iproute2）时退到 lsof
     if (r.ok) {
       const pids = parseSsPids(r.stdout, port);
       if (pids.length > 0) return pids;
     }
-    const l = await exec('lsof', ['-iTCP:' + port, '-sTCP:LISTEN', '-t']);
+    const l = await exec('lsof', ['-iTCP:' + port, '-sTCP:LISTEN', '-t'], { timeoutMs: 6000 });
     return l.ok ? parseLsofPids(l.stdout) : [];
   }
 
   if (platform === 'darwin') {
-    const l = await exec('lsof', ['-iTCP:' + port, '-sTCP:LISTEN', '-t']);
+    const l = await exec('lsof', ['-iTCP:' + port, '-sTCP:LISTEN', '-t'], { timeoutMs: 6000 });
     return l.ok ? parseLsofPids(l.stdout) : [];
   }
 
   return [];
+}
+
+/**
+ * 从 netstat -ano（Windows）输出解析全部监听端口 → PID。
+ *
+ * 与 parseNetstatPids 的区别：一次扫全表，供看板轮询使用。
+ * 高负载时 TCP 连接探测会超时（1.2s 都可能连不上 127.0.0.1），
+ * 但 netstat 仍能准确列出监听 socket，因此状态判定以它为准。
+ *
+ * @param {string} output
+ * @returns {Map<number, number[]>}
+ */
+export function parseNetstatListeners(output) {
+  const map = new Map();
+  if (!output) return map;
+  const re = /^\s*(?:TCP|TCP6)\s+\S+:(\d+)(?:\s|$)\S*\s+\S+\s+LISTENING\s+(\d+)\s*$/gim;
+  for (const m of output.matchAll(re)) {
+    const port = Number.parseInt(m[1], 10);
+    const pid = Number.parseInt(m[2], 10);
+    if (!Number.isInteger(port) || port < 1) continue;
+    if (!map.has(port)) map.set(port, []);
+    if (Number.isInteger(pid) && pid > 0 && !map.get(port).includes(pid)) map.get(port).push(pid);
+  }
+  return map;
+}
+
+/**
+ * 从 ss -ltnp（Linux）输出解析监听端口 → PID。
+ *
+ * @param {string} output
+ * @returns {Map<number, number[]>}
+ */
+export function parseSsListeners(output) {
+  const map = new Map();
+  if (!output) return map;
+  for (const line of output.split('\n')) {
+    if (!/^LISTEN\s/.test(line.trim())) continue;
+    // 本地地址列形如 0.0.0.0:3000 / [::]:3000 / *:3000
+    const m = line.match(/\s(?:[\d.]+|\[[0-9a-fA-F:]*\]|\*):(\d+)\s/);
+    if (!m) continue;
+    const port = Number.parseInt(m[1], 10);
+    if (!Number.isInteger(port) || port < 1) continue;
+    if (!map.has(port)) map.set(port, []);
+    for (const pm of line.matchAll(/pid=(\d+)/g)) {
+      const pid = Number.parseInt(pm[1], 10);
+      if (Number.isInteger(pid) && pid > 0 && !map.get(port).includes(pid)) map.get(port).push(pid);
+    }
+  }
+  return map;
+}
+
+/**
+ * 监听端口表缓存。
+ *
+ * 看板 3 秒轮询一次、9 个项目共享，不能每个项目各跑一次 netstat。
+ * 2 秒缓存既避免重复进程，又保证停止/启动后的状态能很快反映出来。
+ */
+let listenerCache = { at: 0, map: new Map() };
+
+/**
+ * 同一轮看板轮询里，多个项目会并发探测，共享同一个 in-flight 查询。
+ * 没有它时 9 个项目会在缓存为空时同时起 9 个 netstat/ss/lsof。
+ */
+let listenerInFlight = null;
+
+/**
+ * 一次性获取"端口 → 监听 PID[]"。
+ *
+ * @param {boolean} [fresh] true 时绕过缓存（停止/释放等待用）
+ * @returns {Promise<Map<number, number[]>>}
+ */
+export async function listeningPortMap(fresh = false) {
+  const now = Date.now();
+  if (!fresh && now - listenerCache.at < 2000) return listenerCache.map;
+  if (!fresh && listenerInFlight) return listenerInFlight;
+
+  const task = (async () => {
+    const platform = currentPlatform();
+    const map = new Map();
+
+    if (platform === 'win32') {
+      const r = await exec('netstat', ['-ano'], { timeoutMs: 6000 });
+      if (r.ok) for (const [port, pids] of parseNetstatListeners(r.stdout)) map.set(port, pids);
+    } else if (platform === 'linux') {
+      const r = await exec('ss', ['-ltnp'], { timeoutMs: 6000 });
+      if (r.ok) for (const [port, pids] of parseSsListeners(r.stdout)) map.set(port, pids);
+    } else if (platform === 'darwin') {
+      const r = await exec('lsof', ['-nP', '-iTCP', '-sTCP:LISTEN'], { timeoutMs: 6000 });
+      if (r.ok) {
+        for (const line of r.stdout.split('\n')) {
+          const cells = line.trim().split(/\s+/);
+          if (cells.length < 9) continue;
+          const pid = Number.parseInt(cells[1], 10);
+          const m = cells[8]?.match(/:(\d+)$/);
+          if (!m) continue;
+          const port = Number.parseInt(m[1], 10);
+          if (!Number.isInteger(port) || port < 1) continue;
+          if (!map.has(port)) map.set(port, []);
+          if (Number.isInteger(pid) && pid > 0 && !map.get(port).includes(pid)) map.get(port).push(pid);
+        }
+      }
+    }
+
+    listenerCache = { at: Date.now(), map };
+    return map;
+  })();
+
+  if (!fresh) {
+    listenerInFlight = task;
+    const clear = () => {
+      if (listenerInFlight === task) listenerInFlight = null;
+    };
+    task.then(clear, clear);
+  }
+  return task;
 }
 
 /**
@@ -236,6 +353,229 @@ export async function imageNameOfPid(pid) {
 
   const r = await exec('ps', ['-o', 'comm=', '-p', String(pid)]);
   return r.ok ? r.stdout.trim() || null : null;
+}
+
+/* ============================================================
+   进程 → 命令行
+   ============================================================ */
+
+/**
+ * 进程命令行缓存。
+ *
+ * 为什么缓存：看板每 3 秒轮询一次 /api/projects，如果每个项目都单独
+ * 起一个 PowerShell 查命令行，9 个项目就是 9 次 300ms 的进程启动。
+ * 这里一次查全机、共享 5 秒，探测开销可以忽略。
+ *
+ * 为什么不用 wmic：Windows 11 24H2（本机 build 26100）已经移除 wmic，
+ * 必须走 Get-CimInstance。PowerShell 启动慢，所以更不能按 PID 逐个查。
+ */
+let processInfoCache = { at: 0, map: new Map() };
+
+/** 批量查询失败时间。短时间内不重复起 PowerShell，避免 WMI 故障时形成查询风暴。 */
+let processInfoFailAt = 0;
+
+/** 批量查询失败告警节流：看板 3 秒轮询一次，30 秒内只记一条，避免刷屏 */
+let processInfoWarnAt = 0;
+
+/**
+ * 批量查询失败时记录一次 warn（30 秒节流），便于下次排查"命令行为什么读不到"。
+ *
+ * @param {string} reason
+ */
+function warnProcessInfoFailure(reason) {
+  const now = Date.now();
+  if (now - processInfoWarnAt < 30000) return;
+  processInfoWarnAt = now;
+  logger.warn('进程命令行批量查询失败，已降级为按 PID 精确查询', { reason });
+}
+
+/**
+ * 拉取全机 PID → 命令行映射（Windows）或 PID → 命令行（POSIX）。
+ *
+ * 返回 { map, ok }：ok=false 表示本次查询失败（或结果为空），调用方不能把它
+ * 当成"机器上没有任何进程"的有效缓存——否则运行中的项目会被误判为外部进程。
+ *
+ * @param {boolean} [fresh] true 时绕过缓存（停止前校验用，避免拿到 5 秒前的旧进程）
+ * @returns {Promise<{ map: Map<number, string|null>, ok: boolean }>}
+ */
+async function loadProcessInfo(fresh = false) {
+  const now = Date.now();
+  if (!fresh && now - processInfoCache.at < 5000) {
+    return { map: processInfoCache.map, ok: true };
+  }
+  // 批量查询刚失败过：短时间内不要反复起 PowerShell（看板 3 秒一轮、多个项目
+  // 并发探测时会放大成查询风暴），直接返回失败让调用方走按 PID 精确查询。
+  if (!fresh && now - processInfoFailAt < 5000) {
+    return { map: new Map(), ok: false };
+  }
+
+  /** @type {Map<number, string|null>} */
+  const map = new Map();
+  let ok = false;
+  let reason = '';
+  const platform = currentPlatform();
+
+  if (platform === 'win32') {
+    const r = await execPowershell(
+      '[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; ' +
+        'Get-CimInstance Win32_Process | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress',
+      { timeoutMs: 8000 },
+    );
+    if (!r.ok) {
+      reason = r.error || 'PowerShell 执行失败';
+    } else {
+      try {
+        const text = r.stdout.replace(/^\uFEFF/, '').trim();
+        if (text) {
+          const data = JSON.parse(text);
+          for (const item of Array.isArray(data) ? data : [data]) {
+            const pid = Number.parseInt(item?.ProcessId, 10);
+            if (!Number.isInteger(pid) || pid <= 0) continue;
+            map.set(pid, typeof item.CommandLine === 'string' ? item.CommandLine : null);
+          }
+          ok = map.size > 0;
+          if (!ok) reason = 'PowerShell 返回的进程表为空';
+        } else {
+          reason = 'PowerShell 输出为空';
+        }
+      } catch {
+        // PowerShell 输出被截断/混入告警时放弃本次缓存，调用方按"未知"处理
+        reason = 'PowerShell 输出无法解析为 JSON';
+      }
+    }
+  } else if (platform === 'linux') {
+    try {
+      for (const entry of fs.readdirSync('/proc')) {
+        if (!/^\d+$/.test(entry)) continue;
+        try {
+          const raw = fs.readFileSync(`/proc/${entry}/cmdline`, 'utf8');
+          map.set(Number(entry), raw.split('\0').join(' ').trim() || null);
+        } catch {
+          // 进程已退出或权限不足，跳过
+        }
+      }
+      ok = map.size > 0;
+      if (!ok) reason = '/proc 下没有可读的进程命令行';
+    } catch {
+      // /proc 不可用
+      reason = '/proc 不可用';
+    }
+  } else if (platform === 'darwin') {
+    const r = await exec('ps', ['-Ao', 'pid=,command=']);
+    if (!r.ok) {
+      reason = r.error || 'ps 执行失败';
+    } else {
+      for (const line of r.stdout.split('\n')) {
+        const m = line.trim().match(/^(\d+)\s+(.*)$/);
+        if (!m) continue;
+        map.set(Number.parseInt(m[1], 10), m[2] || null);
+      }
+      ok = map.size > 0;
+      if (!ok) reason = 'ps 返回的进程表为空';
+    }
+  } else {
+    reason = `不支持的平台：${platform}`;
+  }
+
+  if (ok) {
+    processInfoCache = { at: Date.now(), map };
+    processInfoFailAt = 0;
+  } else {
+    // 查询失败：不要把空 Map 当成有效缓存（保留旧缓存与时间戳），
+    // 并记录一次便于排查——这是"运行中的项目被判成外部进程"的源头。
+    processInfoFailAt = Date.now();
+    warnProcessInfoFailure(reason || '未知原因');
+  }
+  return { map, ok };
+}
+
+/**
+ * 按 PID 精确查询命令行（批量表缺失或读不到时的兜底）。
+ *
+ * 批量查询偶尔会整体失败（PowerShell 超时、WMI 忙），此时旧实现直接返回
+ * null，调用方会把"读不到"误判成"已验证的外部进程"。这里按 PID 单查一次：
+ * Windows 用 Get-CimInstance 的 -Filter；Linux 读 /proc/<pid>/cmdline；
+ * macOS 用 ps -p <pid> -o command=。
+ *
+ * Windows 仅在 exec 失败（ok=false）时等 200ms 重试一次；ok=true 但输出为空
+ * 说明进程不存在或没有命令行，重试没有意义。
+ *
+ * @param {number} pid
+ * @returns {Promise<string|null>}
+ */
+async function commandLineOfPidExact(pid) {
+  const platform = currentPlatform();
+
+  if (platform === 'win32') {
+    const script =
+      '[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; ' +
+      `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" -ErrorAction SilentlyContinue).CommandLine`;
+    let r = await execPowershell(script, { timeoutMs: 5000 });
+    if (!r.ok) {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      r = await execPowershell(script, { timeoutMs: 5000 });
+    }
+    if (!r.ok) return null;
+    return r.stdout.replace(/^\uFEFF/, '').trim() || null;
+  }
+
+  if (platform === 'linux') {
+    try {
+      const raw = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+      return raw.split('\0').join(' ').trim() || null;
+    } catch {
+      return null;
+    }
+  }
+
+  if (platform === 'darwin') {
+    const r = await exec('ps', ['-p', String(pid), '-o', 'command='], { timeoutMs: 5000 });
+    return r.ok ? r.stdout.trim() || null : null;
+  }
+
+  return null;
+}
+
+/**
+ * 查 PID 的完整命令行。
+ *
+ * 用于判断"端口上的进程到底是不是这个项目的"——只看端口会误判：
+ * 例如 Remotion 渲染也在 3000 端口，会让 githubPopularProjects 显示运行中。
+ *
+ * 查询顺序：批量表 → 按 PID 精确查 →（非 fresh 时）强制刷新批量表再查一遍 →
+ * 再按 PID 精确查一遍。任何一步拿到就返回，全拿不到返回 null。
+ * 这里绝不抛异常：调用方要据此区分"确认外部"与"无法确认"。
+ *
+ * @param {number} pid
+ * @param {{ fresh?: boolean }} [options]
+ * @returns {Promise<string|null>}
+ */
+export async function commandLineOfPid(pid, options = {}) {
+  const id = Number(pid);
+  if (!Number.isInteger(id) || id <= 0) return null;
+
+  // 1. 批量表
+  const first = await loadProcessInfo(options.fresh === true);
+  const cached = first.map.get(id);
+  if (typeof cached === 'string' && cached) return cached;
+
+  // 2. 批量表没有/值为 null：按 PID 精确查
+  const exact = await commandLineOfPidExact(id);
+  if (exact) return exact;
+
+  // 3. 仍拿不到且不是 fresh 请求：可能是 5 秒内刚启动的新进程，强制刷新一次。
+  //    但如果批量查询本身失败了（first.ok=false），再刷一次大概率还是失败，
+  //    而按 PID 精确查询已经试过——直接返回 null，避免多等一次 8 秒超时。
+  if (options.fresh !== true && first.ok) {
+    const refreshed = await loadProcessInfo(true);
+    const again = refreshed.map.get(id);
+    if (typeof again === 'string' && again) return again;
+
+    const exactAgain = await commandLineOfPidExact(id);
+    if (exactAgain) return exactAgain;
+  }
+
+  return null;
 }
 
 /* ============================================================

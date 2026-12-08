@@ -317,6 +317,20 @@ function validateProject(p, index) {
     if (!VALID_STOP_STRATEGIES.includes(stop.strategy)) {
       errors.push(`${where}.stop.strategy: 必须是 ${VALID_STOP_STRATEGIES.join(' / ')}`);
     }
+    // 端口归属校验：端口上的进程命令行必须匹配该正则才算本项目。
+    // 防止 3000 被 Remotion 等无关进程占用时，githubPopularProjects 被误判为
+    // "运行中"，更防止点停止把它们误杀。
+    if (stop.match !== undefined) {
+      if (typeof stop.match !== 'string' || !stop.match.trim()) {
+        errors.push(`${where}.stop.match: 必须是非空正则字符串`);
+      } else {
+        try {
+          new RegExp(stop.match);
+        } catch (err) {
+          errors.push(`${where}.stop.match: 不是合法正则（${err.message}）`);
+        }
+      }
+    }
     if (stop.strategy === 'port') {
       const ports = stop.ports ?? (stop.port !== undefined && stop.port !== null ? [stop.port] : []);
       if (!Array.isArray(ports) || ports.length === 0) {

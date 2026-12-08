@@ -47,7 +47,8 @@
       },
       "stop": {
         "strategy": "port",
-        "port": 3000
+        "port": 3000,
+        "match": "githubPopularProjects[\\\\/]|next-server"
       },
       "url": "http://127.0.0.1:3000",
       "port": 3000,
@@ -79,7 +80,8 @@
         "ports": [
           8686,
           5173
-        ]
+        ],
+        "match": "(?:^|[\\\\/\\s])main\\.py(?:$|[\\s\"'])|AutoTestHub[\\\\/]frontend"
       },
       "url": "http://127.0.0.1:5173",
       "port": 8686,
@@ -258,6 +260,7 @@
       "stop": {
         "strategy": "port",
         "port": 1933,
+        "match": "openviking-server|vikingbot",
         "imageNames": [
           "openviking-server.exe",
           "vikingbot.exe"
