@@ -248,9 +248,9 @@ Release 资产清单：misakano 仓库不发 checksums.txt，配置里留着 `ch
 | 启动 | 主服务就绪后依次拉起 companions；声明了 `port` 就轮询到端口监听为止 |
 | 失败 | `required: true`（默认）的伴随服务没起来 → 本次启动返回失败；主服务保持运行，错误信息说明缺了谁 |
 | 补齐 | 主服务已在运行时不重复拉起，只启动缺失的 companions（看板的"补齐服务"按钮） |
-| 停止 | 停止端口集合 = `stop.ports` ∪ 主服务端口 ∪ `services` 端口 ∪ companion 端口，再按 `imageNames` 回收包装器 |
+| 停止 | 停止端口集合 = `stop.ports` ∪ 主服务端口 ∪ `services` 端口 ∪ companion 端口，再按 `imageNames` 回收包装器；配置 `stop.match` 时先核对端口占用进程命令行，不属于本项目的进程拒绝杀死 |
 | 重启 | 先等上述全部端口释放，再一起拉起 |
-| 状态 | 主服务端口决定 `running`；required companion 缺失时 `degraded=true`，看板显示"部分运行"+ 琥珀灯 + 补齐按钮 |
+| 状态 | 主服务端口（`project.port`，缺省取 `ports[0]`）决定 `running`；required companion 缺失时 `degraded=true`，看板显示"部分运行"+ 琥珀灯 + 补齐按钮 |
 
 **与 `afterReady` 的区别**：`afterReady` 是旧机制，只"尽力执行一条命令"，不校验端口、
 不参与停止集合；保留它只为兼容旧配置。需要共同启停的服务一律用 `companions`。
@@ -277,8 +277,9 @@ AutoTestHub 那种"一个脚本同时拉起两个服务"的场景继续由项目
 ### 4.1 三级探测，任一命中即算运行中
 
 ```
-1. TCP 探测（首选）
-   net.connect(port) → 成功 = 运行中
+1. 端口探测（首选）
+   a. netstat -ano 监听表（2 秒缓存，所有项目共享）里有该端口 = 监听
+   b. 表里没有时用 TCP net.connect(port) 兜底（高负载下 TCP 握手可能超时）
    适用于所有 HTTP 服务。对 0.0.0.0 和 127.0.0.1 都有效。
 
 2. 进程名探测（兜底）
@@ -290,13 +291,20 @@ AutoTestHub 那种"一个脚本同时拉起两个服务"的场景继续由项目
    仅用于管理器自己 spawn 且拿到了 PID 的情况。
 ```
 
-**主服务端口决定 `running`。** 声明了 `port` / `ports` 的项目，只有主服务端口监听才算运行中；
-只有伴随端口（companion 或 `services` 里的子服务）活着会显示"未运行"，
-避免"bot 活着、主服务已死"被误报成运行中。这些端口仍会出现在 `openPorts` 里，
-看板据此点亮子服务 LED。
+**主服务端口决定 `running`。** 主服务端口 = `project.port`；没有时取 `project.ports[0]`。
+声明了主端口后，只有它监听才算运行中；`ports` 里的其他端口（如 AutoTestHub 的 Vite 5173）、
+伴随端口活着都不算。典型场景：后端 8686 已死、前端 5173 还活着，旧逻辑会误判"运行中"，
+并让启动逻辑返回"已在运行"而永远不拉后端——2026-11-19 已修正。
+这些端口仍会出现在 `openPorts` 里，看板据此点亮子服务 LED。
 没有主服务端口的项目（桌面程序、CLI）退化为"任一端口/进程名命中"。
 
 **不做 HTTP 探活**：探活要等首字节，慢且可能被路由 404 干扰。TCP 连上就说明端口被监听，对"启停"这个目的足够了。就绪判定交给日志匹配（`startupMatch`）或超时。
+
+**2026-11-19 修正：状态判定以 netstat 监听表为主、TCP 为兜底。** 机器 100% CPU 时，
+连 `127.0.0.1` 的 TCP 握手也可能超过 1.2s 超时，旧实现连续几轮探测都返回 false，
+看板在"运行中/未运行"之间闪；点启动又走 netstat 判定"已在运行"，形成"启动不起来"的假象。
+现在每次轮询先取一次 `netstat -ano`（2 秒缓存，所有项目共享），表里有的端口直接算监听，
+表里没有才用 TCP 兜底。启动就绪、伴随服务等待、重启释放检测也都走同一套。
 
 **第 0 级：管理器自身。** 请求能到达 API，就说明进程活着——不需要也不应该去 TCP 自连 8780。`probeProject()` 对 `self: true` 的条目直接返回 `runningVia: 'self'` 与 `process.pid`。
 
@@ -330,9 +338,47 @@ async function pidsOnPort(port) {
 | `port` | 反查 PID → `taskkill /F /PID` | LibreTV, gpp, qoder, wb2api |
 | `port` (多端口) | 对每个端口反查，合并 PID 集合后一起杀 | AutoTestHub（8686 + 5173） |
 | `port` + `imageNames` | 端口反查（含 services / companions 声明的端口）+ 进程名，回收包装器/伴随进程 | OpenViking（1933/18791 + openviking-server.exe/vikingbot.exe） |
+| `port` + `match` | 端口反查后，用正则核对占用进程的命令行；命令行可读且不匹配才视为外部程序（停止拒绝杀死、启动拒绝拉起），读不到则按"无法确认"降级处理 | githubPopularProjects（3000 常被 Remotion 占用）、AutoTestHub（区分 main.py 与外部进程） |
 | `procname` | `taskkill /F /IM <name>.exe` | 2048、Grimoire-Echoes 等桌面程序 |
 | `command` | 执行项目自带停止脚本 | 有 `stop.bat` 的项目 |
 | `none` | 仅置状态位 | REA 这类 CLI 工具 |
+
+**为什么需要 `stop.match`（2026-11-19）**：只看端口无法确认"占用者是不是这个项目"。
+Remotion 渲染视频时也会监听 3000，导致 githubPopularProjects 在看板上莫名显示"运行中"；
+点它的停止还会把渲染进程杀掉。配置 `stop.match` 后，探测与启停都会核对命令行，
+外部进程会被明确拒绝，并在提示里带出 PID 与命令行片段。未配置的项目保持原行为。
+
+**包装器 exe 的身份核对**：pip 安装的 console-script（`openviking-server.exe`、`vikingbot.exe`）
+实际由 `python.exe` 执行，进程镜像名永远是 `python.exe`，声明的 exe 名只出现在命令行参数里。
+因此镜像名比对失败后还会检查"命令行是否包含声明的 exe 文件名"；OpenViking 另外配置了
+`stop.match: openviking-server|vikingbot` 作为显式规则。否则这类项目会被误判为外部进程，
+卡片显示未运行，启动和停止都会以"端口被其他进程占用"被拒绝（2026-11-20 修复）。
+
+**身份核对的第三种结果：未知（2026-12-08 修复）**：旧实现把"读不到命令行"直接当成
+"已验证的外部进程"（`{ owned: false, verified: true }`）。命令行查询偶尔失败时（PowerShell/WMI
+批量查询失败、快照里缺少该 PID、进程刚退出、权限不足等），运行中的项目会被判成未运行，
+停止也会返回"端口上的进程不属于本项目"而拒绝执行。现在核对结果分三态：
+
+| 结果 | 条件 | 状态展示 | 启动 | 停止 |
+|---|---|---|---|---|
+| 属于本项目 | 命令行命中 `stop.match`、镜像名命中 `imageName/imageNames`，或命令行包含声明的包装器 exe 名 | 运行中 | 按已在运行处理 | 正常杀死 |
+| 确认外部 | 命令行可读且不匹配任何规则 | 未运行，`foreignPorts` 带出 PID/命令行 | 拒绝启动 | 拒绝停止 |
+| 无法确认 | 命令行读不到（null/空） | 按旧语义视为运行中，`unverifiedPorts` 带出端口/PID | 按已在运行处理并在返回消息里告警 | 不误杀，提示"无法确认身份，请稍后重试" |
+
+几个配套约束：
+
+- **镜像名回收不能绕过三态**：端口循环里已判定为"确认外部"或"无法确认"的 PID，
+  不会再被 `imageName/imageNames` 按同名拉回 targets。
+- **停止后复核端口**：port 策略杀完 targets 后会 fresh 复查全部 stop 端口；只要还有监听，
+  就返回 `ok:false`，避免 update 把"部分停止"当成完全停止后覆盖运行中的文件。
+- **批量查询失败有负缓存**：5 秒内不重复起 PowerShell，直接走按 PID 精确查询；
+  失败时也不再立即刷新整表，避免 WMI 故障时多个项目的并发探测形成查询风暴。
+- **包装器匹配有边界**：声明 `app.exe` 不会再命中 `myapp.exe`。
+
+Windows 上批量 `Get-CimInstance Win32_Process` 失败时，会退到按 PID 精确查询
+（`Get-CimInstance Win32_Process -Filter "ProcessId=<pid>"`，超时 5 秒，exec 失败后 200ms 重试一次）；
+Linux 读 `/proc/<pid>/cmdline`，macOS 用 `ps -p <pid> -o command=`。批量查询失败不会写入缓存，
+并打一条 30 秒节流的 warn，便于下次排查。
 
 **`taskkill /F` 是强杀，不给清理机会。** 对会写状态文件的项目（qoder 的 `accounts/`、wb2api 的 `data/state.json`）有损坏风险。缓解：先发 `taskkill`（无 `/F`，等同 WM_CLOSE），等 3 秒仍在再 `/F`。见 9.1 的"已知取舍"。
 
@@ -663,3 +709,18 @@ github_project_initiator/
 - Web 端推送替代轮询（SSE，8 个项目的状态变化频率不值得）
 - 更新前自动打 tag / 备份当前 commit SHA，便于回滚
 - 与 `gh` CLI 集成查看 PR/Issue（本机未装 gh，且超出"启停更新"范围）
+
+---
+
+## 12. MCP 接入
+
+为方便 ZCode / Claude Desktop / Cursor 等编辑器接入，提供零依赖的 MCP 服务，支持两种传输：
+
+- **Streamable HTTP（推荐）**：管理器进程内直接暴露 `POST /mcp`（无状态 JSON-RPC 2.0），编辑器填 `http://127.0.0.1:8780/mcp` 即可，不需要额外进程；`GPI_MCP=0` 可关闭端点，`GPI_MCP_BASE_URL` 可覆盖内部回环地址（管理器只监听 LAN 地址时用）。
+- **stdio**：直接运行 `src/mcp.js`，stdin/stdout 每行一条消息；stdout 只写协议消息，调试信息写 stderr。适合只支持 stdio 子进程的编辑器。
+- **协议层复用**：两种传输共用 `src/mcp.js` 里的 `TOOLS` / `handlePayload`；HTTP 传输在 `src/mcp-http.js`，只负责读 body、内容协商和状态码。
+- **代理而非内嵌**：两种方式都只做 HTTP 客户端，转发到管理器的 `/api/*`（HTTP 走同进程回环，stdio 走 `GPI_MANAGER_URL`）。管理器的运行期状态（phase / PID / uptime）在管理器进程内存里，另起进程直接 import core 会得到另一份 runtime，和看板状态不一致，因此 MCP 必须先由管理器提供 HTTP 服务。
+- **工具**：`list_projects`、`get_project`、`start_project`、`stop_project`、`restart_project`、`update_project`、`read_project_logs`、`manager_status`、`host_stats`。
+- **安全**：MCP 继承本机用户权限；管理器无鉴权，默认只监听 `127.0.0.1`；HTTP 端点没有新增监听端口，但同样能启停真实项目，只接可信编辑器。
+
+配置示例、环境变量与故障排查见 [mcp.md](./mcp.md)。
