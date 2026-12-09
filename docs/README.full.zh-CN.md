@@ -230,9 +230,12 @@ wb2api-panel 已纳入启停测试范围（2026-10-19 实机验证通过）。
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-startup.ps1
 ```
 
-注册的是**当前用户 HKCU Run 键**（登录时触发），不需要管理员权限；实际启动由
-`scripts/start-manager-hidden.vbs` 完成，全程无窗口。计划任务（`Register-ScheduledTask`）
-在普通用户下会被系统拒绝（拒绝访问），所以没有采用。
+注册的是**当前用户 HKCU Run 键**（登录时触发），不需要管理员权限；启动由
+`scripts/manager-supervisor.vbs` 守护进程完成：它每隔 8 秒探活 `/api/health`，
+不通就用 `scripts/start-manager-hidden.vbs` 同样的方式把管理器拉起来（全程无窗口，
+日志写 `data/logs/supervisor.log`）。所以管理器被误杀/崩溃后会自动恢复，不会出现
+"看板突然打不开"。计划任务（`Register-ScheduledTask`）在普通用户下会被系统拒绝
+（拒绝访问），所以没有采用。
 
 卸载：
 
