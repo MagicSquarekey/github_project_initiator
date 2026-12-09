@@ -108,6 +108,10 @@ namespace GpiFloat
         public const int DWMWCP_ROUND = 2;
         public const int DWMWA_BORDER_COLOR = 34;
         public const int DWMWA_COLOR_NONE = unchecked((int)0xFFFFFFFE);
+        // 非客户区渲染策略：关掉后 DWM 不再给无边框窗口画投影
+        public const int DWMWA_NCRENDERING_POLICY = 2;
+        public const int DWMNCRP_USEWINDOWSTYLE = 0;
+        public const int DWMNCRP_DISABLED = 1;
     }
 
     // ============================================================
@@ -1333,6 +1337,15 @@ namespace GpiFloat
                 Native.SetWindowLong(Handle, Native.GWL_EXSTYLE, ex | Native.WS_EX_LAYERED);
                 _layered = true;
             }
+            // 关掉 DWM 的非客户区渲染：否则窗口会在球周围投下一圈方形阴影
+            try
+            {
+                int policy = Native.DWMNCRP_DISABLED;
+                Native.DwmSetWindowAttribute(Handle, Native.DWMWA_NCRENDERING_POLICY, ref policy, sizeof(int));
+            }
+            catch
+            {
+            }
             Region = null; // 形状交给 alpha 通道，避免 1 位掩码的锯齿边
             RenderBallLayer();
         }
@@ -1343,6 +1356,14 @@ namespace GpiFloat
             int ex = Native.GetWindowLong(Handle, Native.GWL_EXSTYLE);
             Native.SetWindowLong(Handle, Native.GWL_EXSTYLE, ex & ~Native.WS_EX_LAYERED);
             _layered = false;
+            try
+            {
+                int policy = Native.DWMNCRP_USEWINDOWSTYLE;
+                Native.DwmSetWindowAttribute(Handle, Native.DWMWA_NCRENDERING_POLICY, ref policy, sizeof(int));
+            }
+            catch
+            {
+            }
             Invalidate();
         }
 

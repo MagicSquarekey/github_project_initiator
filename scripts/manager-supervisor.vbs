@@ -5,10 +5,13 @@
 '      is down (crashed, killed by a cleanup script, OOM, ...), starts it again
 '   2. every other tick, checks GpiFloat.exe; if the ball is gone, starts it
 '
+' IMPORTANT: the manager is started NON-blocking (Run ..., 0, False). An earlier
+' version used Run(..., True) which blocked the loop while the manager ran, so
+' the float-bar check never executed. 2026-12-09.
+'
 ' Why a separate process: on Windows the manager is only started at logon
-' (HKCU Run); nothing restarts it after it dies. 2026-12-09 the dashboard
-' disappeared because node.exe was terminated externally - no crash log.
-' Same for the float bar: launched from a shell it dies with the shell.
+' (HKCU Run); nothing restarts it after it dies. Same for the float bar:
+' launched from a shell it dies with the shell.
 '
 ' Usage (registered by scripts/install-startup.ps1):
 '   wscript.exe scripts/manager-supervisor.vbs
@@ -85,8 +88,13 @@ Do
         WScript.Sleep 8000
     Else
         Log "manager is down; starting"
-        shell.Run "cmd /c node src\index.js", 0, True
-        Log "manager process exited; will re-check"
-        WScript.Sleep 3000
+        ' 非阻塞启动：否则这里会一直等管理器退出，球的检查永远轮不到
+        shell.Run "cmd /c node src\index.js", 0, False
+        WScript.Sleep 12000
+        If ManagerUp() Then
+            Log "manager is up"
+        Else
+            Log "manager still down after 12s; will retry"
+        End If
     End If
 Loop
