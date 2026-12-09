@@ -756,6 +756,7 @@ github_project_initiator/
 
 - 单个 `.cs` 用系统自带 `csc.exe` 编成约 30 KB 的 exe（WinForms + .NET Framework 4.x），不引入 Electron、不需要 npm 依赖、不联网。
 - 对比：Electron 多 150 MB 且启动慢；PowerShell 常驻内存更高、启动约 1 秒；Edge `--app` 仍吃 150–300 MB，且置顶要靠额外 Win32 调用。
+- **球的渲染**：球形态用分层窗口（`WS_EX_LAYERED` + `UpdateLayeredWindow`，32bpp per-pixel alpha），圆外完全透明；不再依赖 1 位 Region 掩码，也就没有窗口边框/背景色描边，边缘是抗锯齿的。切到面板/条形态时移除 `WS_EX_LAYERED`，回到普通窗口 + 圆角 Region。
 - **只做客户端**：状态与动作全部走现有 `/api/projects` 与 `/api/projects/:id/{start,stop,restart}`，后端零改动；运行期状态只有管理器进程自己知道，桌面端不重复实现探测。
 - **测试钩子**：`--selftest`（只读验证）与 `--action <id> <action>`（与按钮同一动作通道）让链路可无人值守验证；`--show` / `--pin` 便于截图调试。
 

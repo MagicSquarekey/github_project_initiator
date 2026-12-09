@@ -25,6 +25,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.IO;
 using System.Net;
 using System.Runtime.InteropServices;
@@ -55,6 +56,48 @@ namespace GpiFloat
 
         [DllImport("dwmapi.dll")]
         public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+
+        // ---- 分层窗口（球形态用 per-pixel alpha，圆外全透明，没有边框/锯齿）----
+        [StructLayout(LayoutKind.Sequential)]
+        public struct POINT { public int X; public int Y; public POINT(int x, int y) { X = x; Y = y; } }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SIZE { public int CX; public int CY; public SIZE(int x, int y) { CX = x; CY = y; } }
+
+        [StructLayout(LayoutKind.Sequential, Pack = 1)]
+        public struct BLENDFUNCTION
+        {
+            public byte BlendOp;
+            public byte BlendFlags;
+            public byte SourceConstantAlpha;
+            public byte AlphaFormat;
+        }
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetDC(IntPtr hWnd);
+        [DllImport("user32.dll")]
+        public static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+        [DllImport("user32.dll")]
+        public static extern int GetWindowLong(IntPtr hWnd, int index);
+        [DllImport("user32.dll")]
+        public static extern int SetWindowLong(IntPtr hWnd, int index, int newValue);
+        [DllImport("user32.dll")]
+        public static extern bool UpdateLayeredWindow(
+            IntPtr hwnd, IntPtr hdcDst, ref POINT pptDst, ref SIZE psize,
+            IntPtr hdcSrc, ref POINT pptSrc, int crKey, ref BLENDFUNCTION pblend, int dwFlags);
+        [DllImport("gdi32.dll")]
+        public static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+        [DllImport("gdi32.dll")]
+        public static extern IntPtr SelectObject(IntPtr hdc, IntPtr h);
+        [DllImport("gdi32.dll")]
+        public static extern bool DeleteObject(IntPtr hObject);
+        [DllImport("gdi32.dll")]
+        public static extern bool DeleteDC(IntPtr hdc);
+
+        public const int GWL_EXSTYLE = -20;
+        public const int WS_EX_LAYERED = 0x00080000;
+        public const int ULW_ALPHA = 2;
+        public const byte AC_SRC_ALPHA = 1;
 
         public const int MOD_ALT = 0x0001;
         public const int MOD_CONTROL = 0x0002;
@@ -708,6 +751,7 @@ namespace GpiFloat
         private int _totalCount;
         private bool _busy;
         private bool _started;
+        private bool _layered;
 
         // 拖动/点击判定（球和面板标题栏共用）
         private bool _pressed;
@@ -994,11 +1038,11 @@ namespace GpiFloat
                 Size = new Size(S(BALL_SIZE), S(BALL_SIZE));
                 if (_ballPos.IsEmpty || !IsOnScreen(_ballPos, Size)) _ballPos = DefaultBallPos();
                 Location = _ballPos;
-                ApplyCircleRegion();
-                Invalidate();
+                EnterBallRendering();
             }
             else
             {
+                ExitBallRendering();
                 _body.Visible = true;
                 LayoutPanel();
                 int height = PanelHeight();
@@ -1217,14 +1261,20 @@ namespace GpiFloat
 
         private void BallPaint(object sender, PaintEventArgs e)
         {
-            if (_mode != UiMode.Ball) return;
+            if (_mode != UiMode.Ball || _layered) return;
+            DrawBall(e.Graphics);
+        }
 
-            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        /** 球的绘制：普通窗口与分层窗口共用 */
+        private void DrawBall(Graphics g)
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
             Rectangle rect = new Rectangle(S(3), S(3), Width - S(6), Height - S(6));
 
             using (SolidBrush bg = new SolidBrush(Color.FromArgb(30, 34, 42)))
             {
-                e.Graphics.FillEllipse(bg, rect);
+                g.FillEllipse(bg, rect);
             }
 
             double usage = _host.Ok ? _host.MemUsage : 0;
@@ -1236,7 +1286,7 @@ namespace GpiFloat
 
             using (Pen basePen = new Pen(Color.FromArgb(52, 58, 70), S(4)))
             {
-                e.Graphics.DrawEllipse(basePen, rect);
+                g.DrawEllipse(basePen, rect);
             }
             if (usage > 0.005)
             {
@@ -1244,23 +1294,88 @@ namespace GpiFloat
                 {
                     arc.StartCap = LineCap.Round;
                     arc.EndCap = LineCap.Round;
-                    e.Graphics.DrawArc(arc, rect, -90f, (float)(360.0 * Math.Min(1.0, usage)));
+                    g.DrawArc(arc, rect, -90f, (float)(360.0 * Math.Min(1.0, usage)));
                 }
             }
             else
             {
                 using (Pen arc = new Pen(ring, S(4)))
                 {
-                    e.Graphics.DrawEllipse(arc, rect);
+                    g.DrawEllipse(arc, rect);
                 }
             }
 
             string text = _host.Ok ? Math.Round(_host.MemUsage * 100) + "%" : "–";
             using (Font font = new Font("Microsoft YaHei UI", 10.5f, FontStyle.Bold))
+            using (StringFormat fmt = new StringFormat())
             {
-                TextRenderer.DrawText(
-                    e.Graphics, text, font, rect, Color.FromArgb(235, 237, 242),
-                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                fmt.Alignment = StringAlignment.Center;
+                fmt.LineAlignment = StringAlignment.Center;
+                using (SolidBrush fg = new SolidBrush(Color.FromArgb(235, 237, 242)))
+                {
+                    g.DrawString(text, font, fg, new RectangleF(rect.X, rect.Y, rect.Width, rect.Height), fmt);
+                }
+            }
+        }
+
+        // ---------------- 分层窗口：球形态的 per-pixel alpha ----------------
+
+        private void EnterBallRendering()
+        {
+            if (!_layered)
+            {
+                int ex = Native.GetWindowLong(Handle, Native.GWL_EXSTYLE);
+                Native.SetWindowLong(Handle, Native.GWL_EXSTYLE, ex | Native.WS_EX_LAYERED);
+                _layered = true;
+            }
+            Region = null; // 形状交给 alpha 通道，避免 1 位掩码的锯齿边
+            RenderBallLayer();
+        }
+
+        private void ExitBallRendering()
+        {
+            if (!_layered) return;
+            int ex = Native.GetWindowLong(Handle, Native.GWL_EXSTYLE);
+            Native.SetWindowLong(Handle, Native.GWL_EXSTYLE, ex & ~Native.WS_EX_LAYERED);
+            _layered = false;
+            Invalidate();
+        }
+
+        /** 把球画到 32bpp 位图，再用 UpdateLayeredWindow 推上去（圆外 alpha=0） */
+        private void RenderBallLayer()
+        {
+            if (!_layered || Width <= 0 || Height <= 0) return;
+
+            using (Bitmap bmp = new Bitmap(Width, Height, PixelFormat.Format32bppArgb))
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                g.Clear(Color.Transparent);
+                DrawBall(g);
+
+                IntPtr screenDc = Native.GetDC(IntPtr.Zero);
+                IntPtr memDc = Native.CreateCompatibleDC(screenDc);
+                IntPtr hBitmap = bmp.GetHbitmap(Color.FromArgb(0));
+                IntPtr oldBitmap = Native.SelectObject(memDc, hBitmap);
+                try
+                {
+                    Native.SIZE size = new Native.SIZE(bmp.Width, bmp.Height);
+                    Native.POINT src = new Native.POINT(0, 0);
+                    Native.POINT dst = new Native.POINT(Left, Top);
+                    Native.BLENDFUNCTION blend = new Native.BLENDFUNCTION();
+                    blend.BlendOp = 0;
+                    blend.BlendFlags = 0;
+                    blend.SourceConstantAlpha = 255;
+                    blend.AlphaFormat = Native.AC_SRC_ALPHA;
+                    Native.UpdateLayeredWindow(
+                        Handle, screenDc, ref dst, ref size, memDc, ref src, 0, ref blend, Native.ULW_ALPHA);
+                }
+                finally
+                {
+                    Native.SelectObject(memDc, oldBitmap);
+                    Native.DeleteObject(hBitmap);
+                    Native.DeleteDC(memDc);
+                    Native.ReleaseDC(IntPtr.Zero, screenDc);
+                }
             }
         }
 
@@ -1340,8 +1455,15 @@ namespace GpiFloat
         {
             base.OnSizeChanged(e);
             if (Width <= 0 || Height <= 0) return;
-            if (_mode == UiMode.Ball) ApplyCircleRegion();
-            else ApplyRoundRegion();
+            if (_mode == UiMode.Ball)
+            {
+                if (_layered) RenderBallLayer();
+                else ApplyCircleRegion();
+            }
+            else
+            {
+                ApplyRoundRegion();
+            }
         }
 
         protected override void OnHandleCreated(EventArgs e)
@@ -1483,7 +1605,8 @@ namespace GpiFloat
                     UpdateStatsLabel();
                     if (_mode == UiMode.Ball)
                     {
-                        Invalidate();
+                        if (_layered) RenderBallLayer();
+                        else Invalidate();
                         if (_tip.Visible) ShowTip();
                     }
                 });
