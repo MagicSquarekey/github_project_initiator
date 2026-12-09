@@ -1,16 +1,21 @@
 /**
- * 项目管理器 · Windows 悬浮条
+ * 项目管理器 · Windows 悬浮球 / 悬浮条
  *
- * 目的：不必打开看板页面，按一个热键就能看到所有项目的状态并一键启停。
+ * 四种形态，一套状态机：
+ *   Ball    默认：小圆球，只显示内存占用；悬停浮出 CPU+内存；单击展开面板
+ *   Panel   球展开后的面板：CPU/内存 + 项目列表 + 全部启停 + 模式选择
+ *   Bar     常驻横条：同 Panel 内容，但失焦不收起
+ *   Hidden  只剩托盘图标，热键/托盘可再唤出
+ *
+ * 面板右上角：— 收回球，✕ 退到托盘；右下角：球 / 条 / 隐 三选一，与球联动。
  *
  * 设计要点：
- *   - 无边框、置顶、不进任务栏；平时完全隐藏，Ctrl+Alt+M 呼出，失焦/Esc 收起
- *   - 托盘图标常驻（左键显隐、右键菜单），保证热键之前也有入口
  *   - 只做 HTTP 客户端：状态与动作全部走管理器现有 /api（无鉴权，仅本机回环）
- *   - 零第三方依赖：系统自带的 .NET Framework + csc 编译，产物约几十 KB
+ *   - 零第三方依赖：系统自带 .NET Framework + csc 编译，产物约几十 KB
+ *   - 可见时 3 秒轮询；球形态只取 /api/host，展开后才取 /api/projects
  *
  * 编译：float\build.cmd（或 npm run float:build）
- * 自检：GpiFloat.exe --selftest（读一次 API，打印结果后退出，便于无人值守验证）
+ * 自检：GpiFloat.exe --selftest（读一次 API 后退出，便于无人值守验证）
  *
  * 注意：csc 4.0 只支持 C# 5，别用字符串插值、?.、表达式体成员等新语法。
  */
@@ -77,7 +82,6 @@ namespace GpiFloat
         public bool Degraded;
         public int Port;
 
-        /** 看板行上显示的端口文本：主端口优先，没有就空着 */
         public string PortText
         {
             get { return Port > 0 ? Port.ToString() : ""; }
@@ -97,6 +101,24 @@ namespace GpiFloat
         public int UptimeSec;
     }
 
+    /** 本机资源：球和面板顶部只用得到 CPU/内存 */
+    internal sealed class HostStats
+    {
+        public bool Ok;
+        public double CpuUsage;
+        public double MemUsage;
+        public long MemUsedBytes;
+        public long MemTotalBytes;
+    }
+
+    internal enum UiMode
+    {
+        Ball,
+        Panel,
+        Bar,
+        Hidden,
+    }
+
     // ============================================================
     // API 客户端（同步方法，调用方放到线程池里跑）
     // ============================================================
@@ -112,7 +134,7 @@ namespace GpiFloat
             req.Method = method;
             req.Timeout = timeoutMs;
             req.ReadWriteTimeout = timeoutMs;
-            // 本机回环，显式绕开系统代理（Node 侧踩过同样的坑）
+            // 本机回环，显式绕开系统代理
             req.Proxy = null;
             req.KeepAlive = false;
             if (method == "POST") req.ContentLength = 0;
@@ -169,6 +191,14 @@ namespace GpiFloat
             catch { return 0; }
         }
 
+        private static double Dbl(Dictionary<string, object> d, string key)
+        {
+            object v;
+            if (d == null || !d.TryGetValue(key, out v) || v == null) return 0;
+            try { return Convert.ToDouble(v); }
+            catch { return 0; }
+        }
+
         private static int ToInt(object v)
         {
             if (v == null) return 0;
@@ -194,6 +224,37 @@ namespace GpiFloat
             catch
             {
                 return null;
+            }
+        }
+
+        /** CPU/内存快照；失败返回 Ok=false（不抛异常，球形态要静默降级） */
+        public static HostStats Host()
+        {
+            HostStats stats = new HostStats();
+            try
+            {
+                string text = ReadText(Request("/api/host", "GET", 2000));
+                Dictionary<string, object> d =
+                    Ser.DeserializeObject(text) as Dictionary<string, object>;
+                if (d == null) return stats;
+
+                Dictionary<string, object> cpu = d.ContainsKey("cpu")
+                    ? d["cpu"] as Dictionary<string, object>
+                    : null;
+                Dictionary<string, object> mem = d.ContainsKey("memory")
+                    ? d["memory"] as Dictionary<string, object>
+                    : null;
+
+                stats.CpuUsage = cpu != null ? Dbl(cpu, "usage") : 0;
+                stats.MemUsage = mem != null ? Dbl(mem, "usage") : 0;
+                stats.MemUsedBytes = mem != null ? (long)Dbl(mem, "usedBytes") : 0;
+                stats.MemTotalBytes = mem != null ? (long)Dbl(mem, "totalBytes") : 0;
+                stats.Ok = true;
+                return stats;
+            }
+            catch
+            {
+                return stats;
             }
         }
 
@@ -289,7 +350,7 @@ namespace GpiFloat
     }
 
     // ============================================================
-    // 设置（只存窗口位置）
+    // 设置（位置 + 上次的形态）
     // ============================================================
     internal static class Settings
     {
@@ -308,31 +369,56 @@ namespace GpiFloat
             get { return Path.Combine(Dir, "settings.json"); }
         }
 
-        public static Point LoadPosition()
+        public sealed class Data
         {
+            public Point BallPos = Point.Empty;
+            public Point PanelPos = Point.Empty;
+            public UiMode Mode = UiMode.Ball;
+        }
+
+        public static Data Load()
+        {
+            Data data = new Data();
             try
             {
-                if (!File.Exists(FilePath)) return Point.Empty;
+                if (!File.Exists(FilePath)) return data;
                 string text = File.ReadAllText(FilePath, Encoding.UTF8);
                 JavaScriptSerializer ser = new JavaScriptSerializer();
                 Dictionary<string, object> d = ser.DeserializeObject(text) as Dictionary<string, object>;
-                if (d == null || !d.ContainsKey("x") || !d.ContainsKey("y")) return Point.Empty;
-                return new Point(Convert.ToInt32(d["x"]), Convert.ToInt32(d["y"]));
+                if (d == null) return data;
+
+                if (d.ContainsKey("ballX") && d.ContainsKey("ballY"))
+                    data.BallPos = new Point(Convert.ToInt32(d["ballX"]), Convert.ToInt32(d["ballY"]));
+                if (d.ContainsKey("panelX") && d.ContainsKey("panelY"))
+                    data.PanelPos = new Point(Convert.ToInt32(d["panelX"]), Convert.ToInt32(d["panelY"]));
+
+                string mode = d.ContainsKey("mode") ? Convert.ToString(d["mode"]) : null;
+                if (mode == "ball") data.Mode = UiMode.Ball;
+                else if (mode == "bar") data.Mode = UiMode.Bar;
+                else if (mode == "hidden") data.Mode = UiMode.Hidden;
+                else if (mode == "panel") data.Mode = UiMode.Panel;
+                return data;
             }
             catch
             {
-                return Point.Empty;
+                return data;
             }
         }
 
-        public static void SavePosition(Point p)
+        public static void Save(Data data)
         {
             try
             {
                 Directory.CreateDirectory(Dir);
                 Dictionary<string, object> d = new Dictionary<string, object>();
-                d["x"] = p.X;
-                d["y"] = p.Y;
+                d["ballX"] = data.BallPos.X;
+                d["ballY"] = data.BallPos.Y;
+                d["panelX"] = data.PanelPos.X;
+                d["panelY"] = data.PanelPos.Y;
+                d["mode"] = data.Mode == UiMode.Ball ? "ball"
+                    : data.Mode == UiMode.Bar ? "bar"
+                    : data.Mode == UiMode.Hidden ? "hidden"
+                    : "panel";
                 JavaScriptSerializer ser = new JavaScriptSerializer();
                 File.WriteAllText(FilePath, ser.Serialize(d), Encoding.UTF8);
             }
@@ -394,14 +480,14 @@ namespace GpiFloat
             _name.Font = new Font("Microsoft YaHei UI", 9f);
             _name.ForeColor = Color.FromArgb(230, 232, 238);
             _name.TextAlign = ContentAlignment.MiddleLeft;
-            _name.SetBounds(S(18, scale), 0, S(148, scale), Height);
+            _name.SetBounds(S(18, scale), 0, width - S(234, scale), Height);
 
             _port = new Label();
             _port.AutoSize = false;
             _port.Font = new Font("Consolas", 8.5f);
             _port.ForeColor = Color.FromArgb(130, 138, 152);
             _port.TextAlign = ContentAlignment.MiddleRight;
-            _port.SetBounds(S(168, scale), 0, S(94, scale), Height);
+            _port.SetBounds(width - S(208, scale), 0, S(90, scale), Height);
 
             _primary = FloatBar.SmallButton("启动", S(56, scale), S(24, scale), scale);
             _primary.SetBounds(width - S(114, scale), S(5, scale), S(56, scale), S(24, scale));
@@ -455,7 +541,7 @@ namespace GpiFloat
         public void SetData(ProjectInfo info)
         {
             Info = info;
-            _name.Text = Fit(info.Name, _name.Width - S(2, _owner.UiScale));
+            _name.Text = Fit(info.Name, _name.Width - S(10, _owner.UiScale));
             _port.Text = info.PortText;
 
             bool showActions = info.Startable && !info.Self;
@@ -479,7 +565,6 @@ namespace GpiFloat
                 _led.ForeColor = Color.FromArgb(74, 81, 96);
             }
 
-            // 失败原因挂在名称上，鼠标悬停可看
             ToolTip tip = _owner.RowTooltip;
             tip.SetToolTip(this, info.LastError != null ? info.LastError : info.Name);
         }
@@ -500,6 +585,67 @@ namespace GpiFloat
     }
 
     // ============================================================
+    // 悬停气泡（球形态下显示 CPU + 内存）
+    // ============================================================
+    internal sealed class HoverTip : Form
+    {
+        private readonly Label _text;
+
+        public HoverTip(int scale)
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            TopMost = true;
+            StartPosition = FormStartPosition.Manual;
+            BackColor = Color.FromArgb(28, 32, 40);
+            Width = S(176, scale);
+            Height = S(36, scale);
+
+            _text = new Label();
+            _text.Dock = DockStyle.Fill;
+            _text.TextAlign = ContentAlignment.MiddleCenter;
+            _text.Font = new Font("Microsoft YaHei UI", 8.5f);
+            _text.ForeColor = Color.FromArgb(220, 223, 230);
+            _text.BackColor = Color.Transparent;
+            Controls.Add(_text);
+        }
+
+        private static int S(int v, int scale)
+        {
+            return (int)Math.Round(v * scale / 100.0);
+        }
+
+        protected override bool ShowWithoutActivation
+        {
+            get { return true; }
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= 0x08000000; // WS_EX_NOACTIVATE
+                return cp;
+            }
+        }
+
+        public void SetText(string text)
+        {
+            _text.Text = text;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            using (Pen pen = new Pen(Color.FromArgb(60, 66, 78)))
+            {
+                e.Graphics.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
+            }
+        }
+    }
+
+    // ============================================================
     // 主窗口
     // ============================================================
     internal sealed class FloatBar : Form
@@ -507,27 +653,59 @@ namespace GpiFloat
         private const int HOTKEY_ID = 0xB001;
         private const int WM_HOTKEY = Native.WM_HOTKEY;
 
+        // 逻辑尺寸（96dpi），实际按 DPI 缩放
+        private const int BALL_SIZE = 64;
+        private const int PANEL_WIDTH = 420;
+        private const int HEADER_H = 40;
+        private const int FOOTER_H = 44;
+        private const int ROW_H = 34;
+        private const int TOAST_H = 24;
+        private const int OFFLINE_H = 34;
+        private const int MAX_ROWS = 8;
+
         private readonly int _scale;
+
+        // 面板部件（球形态下整体隐藏）
+        private readonly Panel _body;
         private readonly Panel _header;
         private readonly Label _title;
-        private readonly Label _status;
+        private readonly Label _stats;
+        private readonly Button _collapse;
+        private readonly Button _close;
         private readonly FlowLayoutPanel _rows;
         private readonly Panel _footer;
         private readonly Label _toast;
         private readonly Panel _offline;
         private readonly Button _startManager;
+        private readonly Button _modeBall;
+        private readonly Button _modeBar;
+        private readonly Button _modeHidden;
+
         private readonly NotifyIcon _tray;
         private readonly ContextMenuStrip _menu;
         private readonly Timer _poll;
         private readonly Timer _toastTimer;
+        private readonly HoverTip _tip;
+
         private readonly Dictionary<string, ProjectRow> _rowById = new Dictionary<string, ProjectRow>();
         private readonly ToolTip _tooltip = new ToolTip();
 
-        private Point _lastPos = Point.Empty;
-        private bool _dragging;
-        private Point _dragOrigin;
-        private bool _busy;
+        private UiMode _mode = UiMode.Ball;
+        private UiMode _lastShown = UiMode.Panel;
+        private Point _ballPos = Point.Empty;
+        private Point _panelPos = Point.Empty;
+        private HostStats _host = new HostStats();
         private int _shownAt;
+        private int _runningCount;
+        private int _totalCount;
+        private bool _busy;
+        private bool _started;
+
+        // 拖动/点击判定（球和面板标题栏共用）
+        private bool _pressed;
+        private bool _dragged;
+        private Point _pressScreen;
+        private Point _pressForm;
 
         public ToolTip RowTooltip
         {
@@ -537,6 +715,11 @@ namespace GpiFloat
         public int UiScale
         {
             get { return _scale; }
+        }
+
+        public UiMode CurrentMode
+        {
+            get { return _mode; }
         }
 
         public FloatBar()
@@ -554,41 +737,48 @@ namespace GpiFloat
             BackColor = Color.FromArgb(28, 32, 40);
             DoubleBuffered = true;
             KeyPreview = true;
-            Width = S(392);
+            Width = S(PANEL_WIDTH);
 
-            // 顶栏：标题 + 状态（可拖动）
+            _body = new Panel();
+            _body.BackColor = Color.Transparent;
+
+            // ---------------- 顶栏 ----------------
             _header = new Panel();
-            _header.Height = S(36);
             _header.BackColor = Color.Transparent;
             _header.MouseDown += HeaderMouseDown;
             _header.MouseMove += HeaderMouseMove;
-            _header.MouseUp += delegate { _dragging = false; };
+            _header.MouseUp += HeaderMouseUp;
 
             _title = new Label();
             _title.Text = "项目管理器";
             _title.Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold);
             _title.ForeColor = Color.FromArgb(230, 232, 238);
             _title.AutoSize = false;
-            _title.SetBounds(S(12), 0, S(120), S(36));
             _title.TextAlign = ContentAlignment.MiddleLeft;
             _title.MouseDown += HeaderMouseDown;
             _title.MouseMove += HeaderMouseMove;
-            _title.MouseUp += delegate { _dragging = false; };
+            _title.MouseUp += HeaderMouseUp;
 
-            _status = new Label();
-            _status.Font = new Font("Microsoft YaHei UI", 8.5f);
-            _status.ForeColor = Color.FromArgb(130, 138, 152);
-            _status.AutoSize = false;
-            _status.TextAlign = ContentAlignment.MiddleRight;
-            _status.SetBounds(Width - S(212), 0, S(200), S(36));
-            _status.Text = "连接中…";
+            _stats = new Label();
+            _stats.Font = new Font("Microsoft YaHei UI", 8.5f);
+            _stats.ForeColor = Color.FromArgb(130, 138, 152);
+            _stats.AutoSize = false;
+            _stats.TextAlign = ContentAlignment.MiddleLeft;
+            _stats.Text = "CPU – · 内存 –";
+
+            _collapse = SmallButton("—", S(24), S(24), _scale);
+            _collapse.Click += delegate { SetMode(UiMode.Ball); };
+
+            _close = SmallButton("✕", S(24), S(24), _scale);
+            _close.Click += delegate { SetMode(UiMode.Hidden); };
 
             _header.Controls.Add(_title);
-            _header.Controls.Add(_status);
+            _header.Controls.Add(_stats);
+            _header.Controls.Add(_collapse);
+            _header.Controls.Add(_close);
 
-            // 离线提示条
+            // ---------------- 离线提示 ----------------
             _offline = new Panel();
-            _offline.Height = S(34);
             _offline.Visible = false;
             _offline.BackColor = Color.FromArgb(52, 32, 34);
 
@@ -597,27 +787,23 @@ namespace GpiFloat
             offlineText.Font = new Font("Microsoft YaHei UI", 8.5f);
             offlineText.ForeColor = Color.FromArgb(248, 81, 73);
             offlineText.AutoSize = false;
-            offlineText.SetBounds(S(12), 0, S(220), S(34));
             offlineText.TextAlign = ContentAlignment.MiddleLeft;
 
             _startManager = SmallButton("启动管理器", S(84), S(24), _scale);
-            _startManager.SetBounds(Width - S(96), S(5), S(84), S(24));
             _startManager.Click += delegate { StartManager(); };
 
             _offline.Controls.Add(offlineText);
             _offline.Controls.Add(_startManager);
 
-            // 项目行容器
+            // ---------------- 项目行 ----------------
             _rows = new FlowLayoutPanel();
             _rows.FlowDirection = FlowDirection.TopDown;
             _rows.WrapContents = false;
             _rows.AutoScroll = true;
             _rows.BackColor = Color.Transparent;
-            _rows.Height = 0;
 
-            // 提示条
+            // ---------------- 提示条 ----------------
             _toast = new Label();
-            _toast.Height = S(0);
             _toast.Font = new Font("Microsoft YaHei UI", 8.5f);
             _toast.ForeColor = Color.FromArgb(130, 138, 152);
             _toast.AutoEllipsis = true;
@@ -625,38 +811,48 @@ namespace GpiFloat
             _toast.Padding = new Padding(S(12), 0, S(12), 0);
             _toast.Visible = false;
 
-            // 底栏
+            // ---------------- 底栏 ----------------
             _footer = new Panel();
-            _footer.Height = S(44);
             _footer.BackColor = Color.Transparent;
 
-            Button startAll = SmallButton("全部启动", S(112), S(28), _scale);
-            startAll.SetBounds(S(12), S(8), S(112), S(28));
+            Button startAll = SmallButton("全部启动", S(84), S(28), _scale);
             startAll.Click += delegate { DoBulk("start"); };
 
-            Button stopAll = SmallButton("全部停止", S(112), S(28), _scale);
-            stopAll.SetBounds(S(130), S(8), S(112), S(28));
+            Button stopAll = SmallButton("全部停止", S(84), S(28), _scale);
             stopAll.Click += delegate { DoBulk("stop"); };
 
-            Button open = SmallButton("打开看板", S(112), S(28), _scale);
-            open.SetBounds(S(248), S(8), S(112), S(28));
+            Button open = SmallButton("打开看板", S(84), S(28), _scale);
             open.Click += delegate { OpenDashboard(); };
+
+            _modeBall = ModeButton("球", _scale);
+            _modeBall.Click += delegate { SetMode(UiMode.Ball); };
+            _modeBar = ModeButton("条", _scale);
+            _modeBar.Click += delegate { SetMode(UiMode.Bar); };
+            _modeHidden = ModeButton("隐", _scale);
+            _modeHidden.Click += delegate { SetMode(UiMode.Hidden); };
 
             _footer.Controls.Add(startAll);
             _footer.Controls.Add(stopAll);
             _footer.Controls.Add(open);
+            _footer.Controls.Add(_modeBall);
+            _footer.Controls.Add(_modeBar);
+            _footer.Controls.Add(_modeHidden);
 
-            Controls.Add(_footer);
-            Controls.Add(_toast);
-            Controls.Add(_rows);
-            Controls.Add(_offline);
-            Controls.Add(_header);
+            _body.Controls.Add(_header);
+            _body.Controls.Add(_offline);
+            _body.Controls.Add(_rows);
+            _body.Controls.Add(_toast);
+            _body.Controls.Add(_footer);
+            Controls.Add(_body);
 
-            // 托盘
+            // ---------------- 托盘 ----------------
             _menu = new ContextMenuStrip();
-            _menu.Items.Add("显示 / 隐藏\tCtrl+Alt+M", null, delegate { Toggle(); });
-            _menu.Items.Add("打开看板", null, delegate { OpenDashboard(); });
+            _menu.Items.Add("显示面板", null, delegate { SetMode(UiMode.Panel); });
+            _menu.Items.Add("悬浮球", null, delegate { SetMode(UiMode.Ball); });
+            _menu.Items.Add("常驻横条", null, delegate { SetMode(UiMode.Bar); });
+            _menu.Items.Add("隐藏到托盘", null, delegate { SetMode(UiMode.Hidden); });
             _menu.Items.Add(new ToolStripSeparator());
+            _menu.Items.Add("打开看板", null, delegate { OpenDashboard(); });
             _menu.Items.Add("退出", null, delegate { Close(); });
 
             _tray = new NotifyIcon();
@@ -666,13 +862,13 @@ namespace GpiFloat
             _tray.ContextMenuStrip = _menu;
             _tray.MouseClick += delegate(object s, MouseEventArgs e)
             {
-                if (e.Button == MouseButtons.Left) Toggle();
+                if (e.Button == MouseButtons.Left) HotkeyToggle();
             };
 
-            // 轮询：只在可见时跑，隐藏时省 CPU
+            // ---------------- 轮询 ----------------
             _poll = new Timer();
             _poll.Interval = 3000;
-            _poll.Tick += delegate { if (Visible) RefreshAsync(); };
+            _poll.Tick += delegate { OnTick(); };
 
             _toastTimer = new Timer();
             _toastTimer.Interval = 6000;
@@ -682,15 +878,31 @@ namespace GpiFloat
                 HideToast();
             };
 
-            Point pos = Settings.LoadPosition();
-            _lastPos = pos.IsEmpty ? DefaultPosition() : pos;
-            Location = _lastPos;
-            Height = S(36 + 44 + 34 * 6);
+            _tip = new HoverTip(_scale);
+
+            // 球形态的鼠标交互
+            MouseDown += BallMouseDown;
+            MouseMove += BallMouseMove;
+            MouseUp += BallMouseUp;
+            MouseEnter += BallMouseEnter;
+            MouseLeave += BallMouseLeave;
+            Paint += BallPaint;
+
+            // ---------------- 载入设置 ----------------
+            Settings.Data saved = Settings.Load();
+            _ballPos = saved.BallPos;
+            _panelPos = saved.PanelPos;
+            _mode = saved.Mode;
+            if (_mode == UiMode.Panel || _mode == UiMode.Bar) _lastShown = _mode;
 
             Deactivate += delegate
             {
                 if (Program.Pin) return;
-                if (Visible && Environment.TickCount - _shownAt > 600) HideBar();
+                // 面板失焦 → 收回球；球和横条常驻
+                if (_mode == UiMode.Panel && Visible && Environment.TickCount - _shownAt > 600)
+                {
+                    SetMode(UiMode.Ball);
+                }
             };
 
             // 窗口平时不显示，但热键必须已注册——这里强制创建句柄，
@@ -698,10 +910,16 @@ namespace GpiFloat
             IntPtr forced = Handle;
             if (forced == IntPtr.Zero) Settings.AppendLog("创建窗口句柄失败，热键不可用");
 
-            if (Program.ShowAtStart)
+            // 应用上次的形态（默认球）
+            if (_mode == UiMode.Hidden)
             {
-                BeginInvoke(new Action(delegate { ShowBar(); }));
+                _poll.Start();
             }
+            else
+            {
+                SetMode(_mode);
+            }
+            _started = true;
         }
 
         private int S(int v)
@@ -724,31 +942,166 @@ namespace GpiFloat
             return b;
         }
 
-        private Point DefaultPosition()
+        private static Button ModeButton(string text, int scale)
         {
-            Rectangle area = Screen.PrimaryScreen.WorkingArea;
-            return new Point(area.Right - Width - S(24), area.Top + S(80));
+            Button b = SmallButton(text, S2(34, scale), S2(26, scale), scale);
+            b.Font = new Font("Microsoft YaHei UI", 8f);
+            b.Tag = text;
+            return b;
         }
 
-        protected override void OnHandleCreated(EventArgs e)
+        private static int S2(int v, int scale)
         {
-            base.OnHandleCreated(e);
-            ApplyRoundedCorners();
-            if (!Native.RegisterHotKey(Handle, HOTKEY_ID, Native.MOD_CONTROL | Native.MOD_ALT, (int)Keys.M))
+            return (int)Math.Round(v * scale / 100.0);
+        }
+
+        // ---------------- 形态切换 ----------------
+
+        public void SetMode(UiMode mode)
+        {
+            if (mode == UiMode.Hidden)
             {
-                Settings.AppendLog("注册热键 Ctrl+Alt+M 失败（可能被其他程序占用）");
-                ShowToast("热键 Ctrl+Alt+M 注册失败，可用托盘图标打开", true);
+                SaveCurrentPosition();
+                if (_mode == UiMode.Panel || _mode == UiMode.Bar) _lastShown = _mode;
+                _mode = UiMode.Hidden;
+                _tip.Hide();
+                Hide();
+                UpdateModeButtons();
+                SaveSettings();
+                return;
+            }
+
+            SaveCurrentPosition();
+            _mode = mode;
+            if (mode != UiMode.Hidden) _lastShown = mode;
+
+            if (mode == UiMode.Ball)
+            {
+                _body.Visible = false;
+                _tip.Hide();
+                Size = new Size(S(BALL_SIZE), S(BALL_SIZE));
+                if (_ballPos.IsEmpty || !IsOnScreen(_ballPos, Size)) _ballPos = DefaultBallPos();
+                Location = _ballPos;
+                ApplyCircleRegion();
+                Invalidate();
+            }
+            else
+            {
+                _body.Visible = true;
+                LayoutPanel();
+                int height = PanelHeight();
+                Size = new Size(S(PANEL_WIDTH), height);
+                if (_panelPos.IsEmpty || !IsOnScreen(_panelPos, new Size(S(PANEL_WIDTH), height)))
+                    _panelPos = DefaultPanelPos(height);
+                Location = _panelPos;
+                ApplyRoundRegion();
+                RefreshProjects();
+            }
+
+            _shownAt = Environment.TickCount;
+            if (!Visible) Show();
+            if (_started)
+            {
+                Activate();
+                Native.SetForegroundWindow(Handle);
+            }
+            UpdateModeButtons();
+            SaveSettings();
+            RefreshHost();
+            if (!_poll.Enabled) _poll.Start();
+        }
+
+        /** 面板变高/变矮后，保证整窗仍在工作区内（默认位置按 0 行算过高度） */
+        private void EnsureOnScreen()
+        {
+            if (_mode == UiMode.Ball || !Visible) return;
+            Rectangle area = Screen.FromControl(this).WorkingArea;
+            int x = Location.X;
+            int y = Location.Y;
+            if (x + Width > area.Right) x = area.Right - Width;
+            if (y + Height > area.Bottom) y = area.Bottom - Height;
+            if (x < area.Left) x = area.Left;
+            if (y < area.Top) y = area.Top;
+            if (x != Location.X || y != Location.Y)
+            {
+                Location = new Point(x, y);
+                _panelPos = Location;
             }
         }
 
-        protected override void OnHandleDestroyed(EventArgs e)
+        /** 保存的位置是否仍落在当前显示器范围内（换屏/改分辨率后可能失效） */
+        private bool IsOnScreen(Point p, Size size)
         {
-            Native.UnregisterHotKey(Handle, HOTKEY_ID);
-            base.OnHandleDestroyed(e);
+            Rectangle v = SystemInformation.VirtualScreen;
+            Rectangle rect = new Rectangle(p, size);
+            Rectangle hit = Rectangle.Intersect(v, rect);
+            return hit.Width >= S(40) && hit.Height >= S(40);
         }
 
-        private void ApplyRoundedCorners()
+        /** 默认位置：球贴右下角，面板在球上方展开 */
+        private Point DefaultBallPos()
         {
+            Rectangle area = Screen.PrimaryScreen.WorkingArea;
+            return new Point(
+                area.Right - S(BALL_SIZE) - S(24),
+                area.Bottom - S(BALL_SIZE) - S(80));
+        }
+
+        private Point DefaultPanelPos(int height)
+        {
+            Rectangle area = Screen.PrimaryScreen.WorkingArea;
+            return new Point(
+                area.Right - S(PANEL_WIDTH) - S(24),
+                area.Bottom - height - S(80));
+        }
+
+        private void SaveCurrentPosition()
+        {
+            if (!Visible) return;
+            if (_mode == UiMode.Ball) _ballPos = Location;
+            else if (_mode == UiMode.Panel || _mode == UiMode.Bar) _panelPos = Location;
+        }
+
+        private void SaveSettings()
+        {
+            Settings.Data data = new Settings.Data();
+            data.BallPos = _ballPos;
+            data.PanelPos = _panelPos;
+            data.Mode = _mode;
+            Settings.Save(data);
+        }
+
+        private void UpdateModeButtons()
+        {
+            Button[] buttons = new Button[] { _modeBall, _modeBar, _modeHidden };
+            foreach (Button b in buttons)
+            {
+                string tag = b.Tag as string;
+                bool active =
+                    (tag == "球" && _mode == UiMode.Ball) ||
+                    (tag == "条" && (_mode == UiMode.Bar || _mode == UiMode.Panel)) ||
+                    (tag == "隐" && _mode == UiMode.Hidden);
+                b.BackColor = active ? Color.FromArgb(124, 108, 240) : Color.FromArgb(38, 43, 53);
+                b.ForeColor = active ? Color.White : Color.FromArgb(207, 211, 220);
+            }
+        }
+
+        private void ApplyCircleRegion()
+        {
+            using (GraphicsPath path = new GraphicsPath())
+            {
+                path.AddEllipse(0, 0, Width, Height);
+                Region = new Region(path);
+            }
+        }
+
+        private void ApplyRoundRegion()
+        {
+            int r = S(10);
+            using (GraphicsPath path = RoundRect(new Rectangle(0, 0, Width, Height), r))
+            {
+                Region = new Region(path);
+            }
             try
             {
                 int pref = Native.DWMWCP_ROUND;
@@ -759,11 +1112,214 @@ namespace GpiFloat
             }
         }
 
+        private int PanelHeight()
+        {
+            int rows = Math.Min(_rowById.Count * S(ROW_H), S(ROW_H * MAX_ROWS));
+            int height = S(HEADER_H) + rows + S(FOOTER_H);
+            if (_offline.Visible) height += S(OFFLINE_H);
+            if (_toast.Visible) height += S(TOAST_H);
+            return height;
+        }
+
+        /** 面板内各块的显式布局（不依赖 Dock 顺序） */
+        private void LayoutPanel()
+        {
+            int width = S(PANEL_WIDTH);
+            int y = 0;
+
+            _header.SetBounds(0, y, width, S(HEADER_H));
+            _title.SetBounds(S(12), 0, S(96), S(HEADER_H));
+            _stats.SetBounds(S(110), 0, width - S(110) - S(72), S(HEADER_H));
+            _close.SetBounds(width - S(34), S(8), S(24), S(24));
+            _collapse.SetBounds(width - S(62), S(8), S(24), S(24));
+            y += S(HEADER_H);
+
+            if (_offline.Visible)
+            {
+                _offline.SetBounds(0, y, width, S(OFFLINE_H));
+                _startManager.SetBounds(width - S(96), S(5), S(84), S(24));
+                y += S(OFFLINE_H);
+            }
+
+            int rowsHeight = Math.Min(_rowById.Count * S(ROW_H), S(ROW_H * MAX_ROWS));
+            _rows.SetBounds(0, y, width, rowsHeight);
+            y += rowsHeight;
+
+            if (_toast.Visible)
+            {
+                _toast.SetBounds(0, y, width, S(TOAST_H));
+                y += S(TOAST_H);
+            }
+
+            _footer.SetBounds(0, y, width, S(FOOTER_H));
+            int fy = (S(FOOTER_H) - S(28)) / 2;
+            _footer.Controls[0].SetBounds(S(10), fy, S(84), S(28));
+            _footer.Controls[1].SetBounds(S(100), fy, S(84), S(28));
+            _footer.Controls[2].SetBounds(S(190), fy, S(84), S(28));
+            int modeW = S(34);
+            int modeY = (S(FOOTER_H) - S(26)) / 2;
+            int modeX = width - S(10) - (modeW * 3 + S(8));
+            _modeBall.SetBounds(modeX, modeY, modeW, S(26));
+            _modeBar.SetBounds(modeX + modeW + S(4), modeY, modeW, S(26));
+            _modeHidden.SetBounds(modeX + (modeW + S(4)) * 2, modeY, modeW, S(26));
+
+            int rowWidth = width - S(20);
+            foreach (ProjectRow row in _rowById.Values) row.Width = rowWidth;
+
+            // 容器必须跟着内容一起长，否则子控件会被默认 200x100 裁掉
+            _body.SetBounds(0, 0, width, y + S(FOOTER_H));
+        }
+
+        // ---------------- 球的绘制与交互 ----------------
+
+        private void BallPaint(object sender, PaintEventArgs e)
+        {
+            if (_mode != UiMode.Ball) return;
+
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            Rectangle rect = new Rectangle(S(3), S(3), Width - S(6), Height - S(6));
+
+            using (SolidBrush bg = new SolidBrush(Color.FromArgb(30, 34, 42)))
+            {
+                e.Graphics.FillEllipse(bg, rect);
+            }
+
+            double usage = _host.Ok ? _host.MemUsage : 0;
+            Color ring = !_host.Ok
+                ? Color.FromArgb(248, 81, 73)
+                : usage >= 0.9 ? Color.FromArgb(248, 81, 73)
+                : usage >= 0.7 ? Color.FromArgb(210, 153, 34)
+                : Color.FromArgb(63, 185, 80);
+
+            using (Pen basePen = new Pen(Color.FromArgb(52, 58, 70), S(4)))
+            {
+                e.Graphics.DrawEllipse(basePen, rect);
+            }
+            if (usage > 0.005)
+            {
+                using (Pen arc = new Pen(ring, S(4)))
+                {
+                    arc.StartCap = LineCap.Round;
+                    arc.EndCap = LineCap.Round;
+                    e.Graphics.DrawArc(arc, rect, -90f, (float)(360.0 * Math.Min(1.0, usage)));
+                }
+            }
+            else
+            {
+                using (Pen arc = new Pen(ring, S(4)))
+                {
+                    e.Graphics.DrawEllipse(arc, rect);
+                }
+            }
+
+            string text = _host.Ok ? Math.Round(_host.MemUsage * 100) + "%" : "–";
+            using (Font font = new Font("Microsoft YaHei UI", 10.5f, FontStyle.Bold))
+            {
+                TextRenderer.DrawText(
+                    e.Graphics, text, font, rect, Color.FromArgb(235, 237, 242),
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            }
+        }
+
+        private void BallMouseDown(object sender, MouseEventArgs e)
+        {
+            if (_mode != UiMode.Ball || e.Button != MouseButtons.Left) return;
+            _pressed = true;
+            _dragged = false;
+            _pressScreen = Cursor.Position;
+            _pressForm = Location;
+        }
+
+        private void BallMouseMove(object sender, MouseEventArgs e)
+        {
+            if (!_pressed || _mode != UiMode.Ball) return;
+            Point now = Cursor.Position;
+            if (!_dragged &&
+                (Math.Abs(now.X - _pressScreen.X) > 4 || Math.Abs(now.Y - _pressScreen.Y) > 4))
+            {
+                _dragged = true;
+                _tip.Hide();
+            }
+            if (_dragged)
+            {
+                Location = new Point(
+                    _pressForm.X + (now.X - _pressScreen.X),
+                    _pressForm.Y + (now.Y - _pressScreen.Y));
+            }
+        }
+
+        private void BallMouseUp(object sender, MouseEventArgs e)
+        {
+            if (!_pressed) return;
+            _pressed = false;
+            if (_mode != UiMode.Ball) return;
+            if (_dragged)
+            {
+                _ballPos = Location;
+                SaveSettings();
+                return;
+            }
+            SetMode(UiMode.Panel);
+        }
+
+        private void BallMouseEnter(object sender, EventArgs e)
+        {
+            if (_mode != UiMode.Ball) return;
+            ShowTip();
+        }
+
+        private void BallMouseLeave(object sender, EventArgs e)
+        {
+            _tip.Hide();
+        }
+
+        private void ShowTip()
+        {
+            _tip.SetText(_host.Ok
+                ? "CPU " + Math.Round(_host.CpuUsage * 100) + "% · 内存 " + Math.Round(_host.MemUsage * 100) + "%"
+                : "管理器未运行");
+
+            Rectangle area = Screen.FromControl(this).WorkingArea;
+            int x = Right + S(8);
+            int y = Top + (Height - _tip.Height) / 2;
+            if (x + _tip.Width > area.Right) x = Left - _tip.Width - S(8);
+            if (y < area.Top) y = area.Top;
+            if (y + _tip.Height > area.Bottom) y = area.Bottom - _tip.Height;
+            _tip.Location = new Point(x, y);
+            _tip.Show();
+        }
+
+        // ---------------- 窗口事件 ----------------
+
+        /** 尺寸变化后必须重算 Region：否则圆角/圆形裁剪仍按旧尺寸，下半截会被裁掉 */
+        protected override void OnSizeChanged(EventArgs e)
+        {
+            base.OnSizeChanged(e);
+            if (Width <= 0 || Height <= 0) return;
+            if (_mode == UiMode.Ball) ApplyCircleRegion();
+            else ApplyRoundRegion();
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            if (!Native.RegisterHotKey(Handle, HOTKEY_ID, Native.MOD_CONTROL | Native.MOD_ALT, (int)Keys.M))
+            {
+                Settings.AppendLog("注册热键 Ctrl+Alt+M 失败（可能被其他程序占用）");
+            }
+        }
+
+        protected override void OnHandleDestroyed(EventArgs e)
+        {
+            Native.UnregisterHotKey(Handle, HOTKEY_ID);
+            base.OnHandleDestroyed(e);
+        }
+
         protected override void WndProc(ref Message m)
         {
             if (m.Msg == WM_HOTKEY && m.WParam.ToInt32() == HOTKEY_ID)
             {
-                Toggle();
+                HotkeyToggle();
                 return;
             }
             base.WndProc(ref m);
@@ -773,7 +1329,7 @@ namespace GpiFloat
         {
             if (e.KeyCode == Keys.Escape)
             {
-                HideBar();
+                if (_mode == UiMode.Panel || _mode == UiMode.Bar) SetMode(UiMode.Ball);
                 e.Handled = true;
                 return;
             }
@@ -783,67 +1339,100 @@ namespace GpiFloat
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
-            _poll.Start();
-            RefreshAsync();
+            if (!_poll.Enabled) _poll.Start();
         }
 
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
             _poll.Stop();
+            _tip.Dispose();
             _tray.Visible = false;
             _tray.Dispose();
+            SaveSettings();
             base.OnFormClosed(e);
         }
 
-        // ---------------- 显示 / 隐藏 ----------------
-
-        private void Toggle()
+        /** 热键/托盘左键：Hidden → 上次形态；Ball → Panel；Panel/Bar → Ball */
+        private void HotkeyToggle()
         {
-            if (Visible) HideBar();
-            else ShowBar();
-        }
-
-        private void ShowBar()
-        {
-            if (_lastPos.IsEmpty) _lastPos = DefaultPosition();
-            Location = _lastPos;
-            _shownAt = Environment.TickCount;
-            Show();
-            Activate();
-            Native.SetForegroundWindow(Handle);
-            RefreshAsync();
-        }
-
-        private void HideBar()
-        {
-            Settings.SavePosition(Location);
-            _lastPos = Location;
-            Hide();
+            if (_mode == UiMode.Hidden) SetMode(_lastShown == UiMode.Bar ? UiMode.Bar : UiMode.Panel);
+            else if (_mode == UiMode.Ball) SetMode(UiMode.Panel);
+            else SetMode(UiMode.Ball);
         }
 
         private void HeaderMouseDown(object sender, MouseEventArgs e)
         {
             if (e.Button != MouseButtons.Left) return;
-            _dragging = true;
-            _dragOrigin = e.Location;
+            _pressed = true;
+            _dragged = false;
+            _pressScreen = Cursor.Position;
+            _pressForm = Location;
         }
 
         private void HeaderMouseMove(object sender, MouseEventArgs e)
         {
-            if (!_dragging) return;
-            Point screen = PointToScreen(e.Location);
-            Location = new Point(screen.X - _dragOrigin.X, screen.Y - _dragOrigin.Y);
+            if (!_pressed) return;
+            Point now = Cursor.Position;
+            if (!_dragged &&
+                (Math.Abs(now.X - _pressScreen.X) > 4 || Math.Abs(now.Y - _pressScreen.Y) > 4))
+            {
+                _dragged = true;
+            }
+            if (_dragged)
+            {
+                Location = new Point(
+                    _pressForm.X + (now.X - _pressScreen.X),
+                    _pressForm.Y + (now.Y - _pressScreen.Y));
+            }
         }
 
-        protected override void OnLocationChanged(EventArgs e)
+        private void HeaderMouseUp(object sender, MouseEventArgs e)
         {
-            base.OnLocationChanged(e);
-            if (Visible) _lastPos = Location;
+            if (!_pressed) return;
+            _pressed = false;
+            if (_dragged)
+            {
+                _panelPos = Location;
+                SaveSettings();
+            }
+            _dragged = false;
         }
 
-        // ---------------- 数据刷新 ----------------
+        // ---------------- 轮询 ----------------
 
-        public void RefreshAsync()
+        private void OnTick()
+        {
+            if (!Visible || _mode == UiMode.Hidden) return;
+            RefreshHost();
+            if (_mode != UiMode.Ball) RefreshProjects();
+        }
+
+        public void RefreshHost()
+        {
+            RunBackground(
+                delegate { return Api.Host(); },
+                delegate(object result, Exception error)
+                {
+                    HostStats stats = result as HostStats;
+                    _host = (error == null && stats != null) ? stats : new HostStats();
+                    UpdateStatsLabel();
+                    if (_mode == UiMode.Ball)
+                    {
+                        Invalidate();
+                        if (_tip.Visible) ShowTip();
+                    }
+                });
+        }
+
+        private void UpdateStatsLabel()
+        {
+            string head = _totalCount > 0 ? _runningCount + "/" + _totalCount + " · " : "";
+            _stats.Text = head + (_host.Ok
+                ? "CPU " + Math.Round(_host.CpuUsage * 100) + "% · 内存 " + Math.Round(_host.MemUsage * 100) + "%"
+                : "CPU – · 内存 –");
+        }
+
+        public void RefreshProjects()
         {
             RunBackground(
                 delegate { return Api.Projects(); },
@@ -885,15 +1474,19 @@ namespace GpiFloat
         private void SetOffline(bool offline)
         {
             _offline.Visible = offline;
+            if (_mode == UiMode.Ball) return;
             if (offline)
             {
-                _status.Text = "● 管理器未运行";
-                _status.ForeColor = Color.FromArgb(248, 81, 73);
                 _rows.Controls.Clear();
                 _rowById.Clear();
-                _rows.Height = 0;
-                LayoutHeight();
+                _runningCount = 0;
+                _totalCount = 0;
+                UpdateStatsLabel();
             }
+            LayoutPanel();
+            int height = PanelHeight();
+            if (Height != height) Height = height;
+            EnsureOnScreen();
         }
 
         private void RenderRows(List<ProjectInfo> projects)
@@ -908,12 +1501,11 @@ namespace GpiFloat
                 total++;
                 if (p.Running) running++;
             }
-            _status.Text = "● 运行中 " + running + " / " + total;
-            _status.ForeColor = running > 0
-                ? Color.FromArgb(63, 185, 80)
-                : Color.FromArgb(130, 138, 152);
+            _runningCount = running;
+            _totalCount = total;
+            UpdateStatsLabel();
 
-            int rowWidth = ClientSize.Width - S(16);
+            int rowWidth = ClientSize.Width - S(20);
             List<string> seen = new List<string>();
 
             foreach (ProjectInfo p in projects)
@@ -933,7 +1525,6 @@ namespace GpiFloat
                 row.SetData(p);
             }
 
-            // 注册表里已移除的项目：把行也删掉
             List<string> gone = new List<string>();
             foreach (KeyValuePair<string, ProjectRow> pair in _rowById)
             {
@@ -947,36 +1538,10 @@ namespace GpiFloat
                 _rowById.Remove(id);
             }
 
-            LayoutHeight();
-        }
-
-        private void LayoutHeight()
-        {
-            int width = ClientSize.Width;
-            int y = 0;
-
-            _header.SetBounds(0, y, width, S(36));
-            y += S(36);
-
-            if (_offline.Visible)
-            {
-                _offline.SetBounds(0, y, width, S(34));
-                _startManager.SetBounds(width - S(96), S(5), S(84), S(24));
-                y += S(34);
-            }
-
-            int rows = _rowById.Count;
-            int rowsHeight = Math.Min(rows * S(34), S(34 * 8));
-            _rows.SetBounds(0, y, width, rowsHeight);
-            y += rowsHeight;
-
-            int toastHeight = _toast.Visible ? S(24) : 0;
-            _toast.SetBounds(0, y, width, toastHeight);
-            y += toastHeight;
-
-            int height = y + S(44);
-            _footer.SetBounds(0, y, width, S(44));
+            LayoutPanel();
+            int height = PanelHeight();
             if (Height != height) Height = height;
+            EnsureOnScreen();
         }
 
         // ---------------- 动作 ----------------
@@ -1005,7 +1570,7 @@ namespace GpiFloat
                     {
                         ShowToast(res.Message, !res.Ok);
                     }
-                    RefreshAsync();
+                    RefreshProjects();
                 });
         }
 
@@ -1055,7 +1620,7 @@ namespace GpiFloat
                     {
                         ShowToast("已完成", false);
                     }
-                    RefreshAsync();
+                    RefreshProjects();
                 });
         }
 
@@ -1090,7 +1655,7 @@ namespace GpiFloat
                 {
                     retry.Stop();
                     retry.Dispose();
-                    RefreshAsync();
+                    RefreshProjects();
                 };
                 retry.Start();
             }
@@ -1131,22 +1696,32 @@ namespace GpiFloat
             if (string.IsNullOrEmpty(text)) return;
             _toast.Text = text.Replace("\r", " ").Replace("\n", " ");
             _toast.ForeColor = error ? Color.FromArgb(248, 81, 73) : Color.FromArgb(139, 148, 158);
-            _toast.Height = S(24);
             _toast.Visible = true;
-            LayoutHeight();
             _toastTimer.Stop();
             _toastTimer.Start();
             Settings.AppendLog((error ? "ERR " : "OK  ") + text);
+            if (_mode != UiMode.Ball)
+            {
+                LayoutPanel();
+                int height = PanelHeight();
+                if (Height != height) Height = height;
+                EnsureOnScreen();
+            }
         }
 
         private void HideToast()
         {
             _toast.Visible = false;
-            _toast.Height = 0;
-            LayoutHeight();
+            if (_mode != UiMode.Ball)
+            {
+                LayoutPanel();
+                int height = PanelHeight();
+                if (Height != height) Height = height;
+                EnsureOnScreen();
+            }
         }
 
-        // ---------------- 托盘图标 ----------------
+        // ---------------- 图标 ----------------
 
         private static Icon MakeTrayIcon()
         {
@@ -1205,6 +1780,12 @@ namespace GpiFloat
             }
             sb.AppendLine("health ok=" + health.Ok + " version=" + health.Version);
 
+            HostStats host = Api.Host();
+            sb.AppendLine(
+                "host ok=" + host.Ok
+                + " cpu=" + Math.Round(host.CpuUsage * 100) + "%"
+                + " mem=" + Math.Round(host.MemUsage * 100) + "%");
+
             List<ProjectInfo> projects = Api.Projects();
             int running = 0;
             foreach (ProjectInfo p in projects)
@@ -1236,10 +1817,10 @@ namespace GpiFloat
 
     internal static class Program
     {
-        /** --show：启动后立即显示悬浮条（默认隐藏，只靠热键） */
+        /** --show：启动后直接展开面板（默认是球） */
         public static bool ShowAtStart;
 
-        /** --pin：禁用"失焦自动收起"（截图/调试用） */
+        /** --pin：禁用"面板失焦自动收回球"（截图/调试用） */
         public static bool Pin;
 
         [STAThread]
@@ -1250,6 +1831,7 @@ namespace GpiFloat
                 Environment.ExitCode = SelfTest.Run();
                 return;
             }
+
             if (args != null)
             {
                 for (int i = 0; i < args.Length; i++)
@@ -1275,7 +1857,13 @@ namespace GpiFloat
                 Native.SetProcessDPIAware();
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
-                Application.Run(new FloatBar());
+
+                FloatBar bar = new FloatBar();
+                if (Program.ShowAtStart && bar.CurrentMode != UiMode.Panel)
+                {
+                    bar.SetMode(UiMode.Panel);
+                }
+                Application.Run(bar);
             }
         }
     }
