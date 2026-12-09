@@ -278,7 +278,7 @@ namespace GpiFloat
             HostStats stats = new HostStats();
             try
             {
-                string text = ReadText(Request("/api/host", "GET", 2000));
+                string text = ReadText(Request("/api/host", "GET", 4000));
                 Dictionary<string, object> d =
                     Ser.DeserializeObject(text) as Dictionary<string, object>;
                 if (d == null) return stats;
@@ -306,7 +306,7 @@ namespace GpiFloat
         /** 拉全量项目状态；失败抛异常（调用方决定怎么提示） */
         public static List<ProjectInfo> Projects()
         {
-            string text = ReadText(Request("/api/projects", "GET", 2500));
+            string text = ReadText(Request("/api/projects", "GET", 8000));
             Dictionary<string, object> root =
                 Ser.DeserializeObject(text) as Dictionary<string, object>;
             object[] items = root != null && root.ContainsKey("projects")
@@ -728,6 +728,7 @@ namespace GpiFloat
         private readonly Panel _footer;
         private readonly Label _toast;
         private readonly Panel _offline;
+        private readonly Label _offlineText;
         private readonly Button _startManager;
         private readonly Button _modeBall;
         private readonly Button _modeBar;
@@ -752,6 +753,8 @@ namespace GpiFloat
         private bool _busy;
         private bool _started;
         private bool _layered;
+        private bool _projectsInFlight;
+        private int _projectFailures;
 
         // 拖动/点击判定（球和面板标题栏共用）
         private bool _pressed;
@@ -834,17 +837,18 @@ namespace GpiFloat
             _offline.Visible = false;
             _offline.BackColor = Color.FromArgb(52, 32, 34);
 
-            Label offlineText = new Label();
-            offlineText.Text = "管理器未运行（127.0.0.1:8780）";
-            offlineText.Font = new Font("Microsoft YaHei UI", 8.5f);
-            offlineText.ForeColor = Color.FromArgb(248, 81, 73);
-            offlineText.AutoSize = false;
-            offlineText.TextAlign = ContentAlignment.MiddleLeft;
+            _offlineText = new Label();
+            _offlineText.Text = "管理器未运行（127.0.0.1:8780）";
+            _offlineText.Font = new Font("Microsoft YaHei UI", 8.5f);
+            _offlineText.ForeColor = Color.FromArgb(248, 81, 73);
+            _offlineText.AutoSize = false;
+            _offlineText.AutoEllipsis = true;
+            _offlineText.TextAlign = ContentAlignment.MiddleLeft;
 
             _startManager = SmallButton("启动管理器", S(84), S(24), _scale);
             _startManager.Click += delegate { StartManager(); };
 
-            _offline.Controls.Add(offlineText);
+            _offline.Controls.Add(_offlineText);
             _offline.Controls.Add(_startManager);
 
             // ---------------- 项目行 ----------------
@@ -906,7 +910,7 @@ namespace GpiFloat
             AttachDrag(_footer);
             AttachDrag(_toast);
             AttachDrag(_offline);
-            AttachDrag(offlineText);
+            AttachDrag(_offlineText);
 
             // ---------------- 托盘 ----------------
             _menu = new ContextMenuStrip();
@@ -1224,6 +1228,7 @@ namespace GpiFloat
             if (_offline.Visible)
             {
                 _offline.SetBounds(0, y, width, S(OFFLINE_H));
+                _offlineText.SetBounds(S(12), 0, width - S(104), S(OFFLINE_H));
                 _startManager.SetBounds(width - S(96), S(5), S(84), S(24));
                 y += S(OFFLINE_H);
             }
@@ -1622,15 +1627,26 @@ namespace GpiFloat
 
         public void RefreshProjects()
         {
+            // 同一时间只允许一个在途请求，避免管理器忙时自己把队列堆满
+            if (_projectsInFlight) return;
+            _projectsInFlight = true;
+
             RunBackground(
                 delegate { return Api.Projects(); },
                 delegate(object result, Exception error)
                 {
+                    _projectsInFlight = false;
+
                     if (error != null)
                     {
-                        SetOffline(true);
+                        _projectFailures++;
+                        // 一次超时很常见（机器满载、管理器刚重启），先保留旧数据；
+                        // 连续两次才提示，连续三次才清空列表。
+                        if (_projectFailures >= 2) SetOffline(true);
                         return;
                     }
+
+                    _projectFailures = 0;
                     SetOffline(false);
                     RenderRows(result as List<ProjectInfo>);
                 });
@@ -1663,7 +1679,9 @@ namespace GpiFloat
         {
             _offline.Visible = offline;
             if (_mode == UiMode.Ball) return;
-            if (offline)
+
+            // 只有确认连续失败（>=3 次）才清空项目行，避免一次超时把列表抹掉
+            if (offline && _projectFailures >= 3 && _rowById.Count > 0)
             {
                 _rows.Controls.Clear();
                 _rowById.Clear();
