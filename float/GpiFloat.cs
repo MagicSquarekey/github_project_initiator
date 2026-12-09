@@ -513,6 +513,13 @@ namespace GpiFloat
             Controls.Add(_primary);
             Controls.Add(_restart);
             Controls.Add(_readonly);
+
+            // 行内空白/文字也能拖动整框（按钮保持点击语义）
+            _owner.AttachDrag(this);
+            _owner.AttachDrag(_led);
+            _owner.AttachDrag(_name);
+            _owner.AttachDrag(_port);
+            _owner.AttachDrag(_readonly);
         }
 
         private static int S(int v, int scale)
@@ -697,7 +704,6 @@ namespace GpiFloat
         private Point _ballPos = Point.Empty;
         private Point _panelPos = Point.Empty;
         private HostStats _host = new HostStats();
-        private int _shownAt;
         private int _runningCount;
         private int _totalCount;
         private bool _busy;
@@ -847,6 +853,17 @@ namespace GpiFloat
             _body.Controls.Add(_footer);
             Controls.Add(_body);
 
+            // 整框可拖：容器、标题、统计、行区、底栏、离线条、提示条
+            AttachDrag(_body);
+            AttachDrag(_header);
+            AttachDrag(_title);
+            AttachDrag(_stats);
+            AttachDrag(_rows);
+            AttachDrag(_footer);
+            AttachDrag(_toast);
+            AttachDrag(_offline);
+            AttachDrag(offlineText);
+
             // ---------------- 托盘 ----------------
             _menu = new ContextMenuStrip();
             _menu.Items.Add("显示面板", null, delegate { SetMode(UiMode.Panel); });
@@ -897,16 +914,6 @@ namespace GpiFloat
             _mode = saved.Mode;
             if (_mode == UiMode.Panel || _mode == UiMode.Bar) _lastShown = _mode;
             if (Program.ForceBall) _mode = UiMode.Ball;
-
-            Deactivate += delegate
-            {
-                if (Program.Pin) return;
-                // 面板失焦 → 收回球；球和横条常驻
-                if (_mode == UiMode.Panel && Visible && Environment.TickCount - _shownAt > 600)
-                {
-                    SetMode(UiMode.Ball);
-                }
-            };
 
             // 窗口平时不显示，但热键必须已注册——这里强制创建句柄，
             // 触发 OnHandleCreated 里的 RegisterHotKey。
@@ -975,6 +982,7 @@ namespace GpiFloat
             }
 
             SaveCurrentPosition();
+            UiMode prev = _mode;
             _mode = mode;
             if (mode != UiMode.Hidden) _lastShown = mode;
 
@@ -995,6 +1003,9 @@ namespace GpiFloat
                 LayoutPanel();
                 int height = PanelHeight();
                 Size = new Size(S(PANEL_WIDTH), height);
+                // 从球展开：面板贴着球展开（按球所在象限对齐到球的角），
+                // 不再跳到上次面板的位置；球本身的位置保持不变
+                if (prev == UiMode.Ball) _panelPos = PanelPosFromBall(height);
                 if (_panelPos.IsEmpty || !IsOnScreen(_panelPos, new Size(S(PANEL_WIDTH), height)))
                     _panelPos = DefaultPanelPos(height);
                 Location = _panelPos;
@@ -1002,7 +1013,6 @@ namespace GpiFloat
                 RefreshProjects();
             }
 
-            _shownAt = Environment.TickCount;
             if (!Visible) Show();
             if (_started)
             {
@@ -1040,6 +1050,35 @@ namespace GpiFloat
             Rectangle rect = new Rectangle(p, size);
             Rectangle hit = Rectangle.Intersect(v, rect);
             return hit.Width >= S(40) && hit.Height >= S(40);
+        }
+
+        /**
+         * 从球的位置推导面板位置：球在屏幕右半边就把面板右边缘对齐球的右边缘，
+         * 在下半边就把底边对齐球的底边，最后夹回工作区。
+         * 效果是"球在原地展开成面板"，而不是跳到别处。
+         */
+        private Point PanelPosFromBall(int height)
+        {
+            // 必须按"球"的位置取屏幕：此时窗口已经被改成面板尺寸，
+            // FromControl 会按跨屏后的中心判到另一块显示器上。
+            Point ballCenter = new Point(
+                _ballPos.X + S(BALL_SIZE) / 2,
+                _ballPos.Y + S(BALL_SIZE) / 2);
+            Rectangle area = Screen.FromPoint(ballCenter).WorkingArea;
+            int w = S(PANEL_WIDTH);
+            int x = _ballPos.X;
+            int y = _ballPos.Y;
+
+            if (_ballPos.X + S(BALL_SIZE) / 2 >= area.Left + area.Width / 2)
+                x = _ballPos.X + S(BALL_SIZE) - w;
+            if (_ballPos.Y + S(BALL_SIZE) / 2 >= area.Top + area.Height / 2)
+                y = _ballPos.Y + S(BALL_SIZE) - height;
+
+            if (x + w > area.Right) x = area.Right - w;
+            if (y + height > area.Bottom) y = area.Bottom - height;
+            if (x < area.Left) x = area.Left;
+            if (y < area.Top) y = area.Top;
+            return new Point(x, y);
         }
 
         /** 默认位置：球贴右下角，面板在球上方展开 */
@@ -1260,6 +1299,7 @@ namespace GpiFloat
             if (_dragged)
             {
                 _ballPos = Location;
+                _panelPos = Location;
                 SaveSettings();
                 return;
             }
@@ -1375,6 +1415,14 @@ namespace GpiFloat
             else SetMode(UiMode.Ball);
         }
 
+        /** 把"拖动窗口"挂到任意控件上（按钮除外），实现整框可拖 */
+        public void AttachDrag(Control c)
+        {
+            c.MouseDown += HeaderMouseDown;
+            c.MouseMove += HeaderMouseMove;
+            c.MouseUp += HeaderMouseUp;
+        }
+
         private void HeaderMouseDown(object sender, MouseEventArgs e)
         {
             if (e.Button != MouseButtons.Left) return;
@@ -1407,7 +1455,9 @@ namespace GpiFloat
             _pressed = false;
             if (_dragged)
             {
+                // 面板拖到哪，收回球时就回到哪：两者共用一个锚点
                 _panelPos = Location;
+                _ballPos = Location;
                 SaveSettings();
             }
             _dragged = false;
