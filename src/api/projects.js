@@ -272,6 +272,8 @@ export async function describeProject(project, options = {}) {
     degraded,
 
     ports,
+    // 登记路径是否还在：项目被搬走/删掉时卡片要能看出来，而不是启停时才失败
+    pathExists: fs.existsSync(project.path),
     url: project.url ? withoutRootSlash(project.url) : null,
     // 同一地址在本机每张网卡上的可点链接（远程访问用，不用记 IP）
     urls: self ? selfUrls(options.host) : expandUrl(project.url, options.remote),

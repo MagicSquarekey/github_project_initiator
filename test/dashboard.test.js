@@ -117,6 +117,16 @@ test('渲染所有项目卡片', () => {
   assert.equal(grid.children.length, 2);
 });
 
+test('登记路径不存在时卡片显示警告', () => {
+  const a = loadDashboard();
+  a.render([proj({ id: 'moved', name: 'Moved', path: 'C:/old/AutoTestHub', pathExists: false })]);
+  assert.match(a.grid.children.join(''), /路径不存在/);
+
+  const b = loadDashboard();
+  b.render([proj({ id: 'ok', name: 'OK', path: 'C:/new/AutoTestHub', pathExists: true })]);
+  assert.doesNotMatch(b.grid.children.join(''), /路径不存在/);
+});
+
 test('多地址：urls 全部渲染为可点击链接', () => {
   const { render, grid } = loadDashboard();
   render([

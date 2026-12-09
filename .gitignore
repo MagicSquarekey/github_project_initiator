@@ -16,6 +16,7 @@ data/backups/
 data/release/
 data/*.tmp
 data/*.bak
+data/*.bak-*
 
 # 运行日志（任何位置）
 *.log
