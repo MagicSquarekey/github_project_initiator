@@ -1,7 +1,9 @@
-# 悬浮条开机自启（可选）
+# 悬浮球开机自启（可选）
 #
 # 把编译好的 GpiFloat.exe 复制到 %LOCALAPPDATA%\gpi-float\ 并写入 HKCU Run 键，
-# 登录时后台启动，Ctrl+Alt+M 随叫随到。不需要管理员权限。
+# 登录时后台启动，默认以"球"形态出现（--ball），Ctrl+Alt+M 随叫随到。
+# 同时把仓库路径以 --root 传入，副本在仓库外也能"启动管理器"。
+# 不需要管理员权限。
 #
 # 用法：
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-floatbar-startup.ps1
@@ -42,10 +44,10 @@ if (-not (Test-Path $InstallDir)) {
 }
 Copy-Item -Path $Source -Destination $Target -Force
 
-$Command = "`"$Target`""
+$Command = "`"$Target`" --ball --root `"$Root`""
 Set-ItemProperty -Path $RunKey -Name $ValueName -Value $Command
 
-Write-Host "[OK] Autostart registered (float bar starts hidden at logon)" -ForegroundColor Green
+Write-Host "[OK] Autostart registered (starts as a ball at logon)" -ForegroundColor Green
 Write-Host "     Registry : $RunKey"
 Write-Host "     Value    : $ValueName = $Command"
 Write-Host "     Hotkey   : Ctrl+Alt+M"

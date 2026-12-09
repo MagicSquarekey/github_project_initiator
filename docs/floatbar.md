@@ -50,7 +50,9 @@ float\bin\GpiFloat.exe
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-floatbar-startup.ps1
 ```
 
-脚本把 exe 复制到 `%LOCALAPPDATA%\gpi-float\` 并写入 HKCU Run 键（登录后隐藏启动），不需要管理员权限。卸载：
+脚本把 exe 复制到 `%LOCALAPPDATA%\gpi-float\`，写入 HKCU Run 键，并以 `--ball --root <仓库路径>` 启动：
+登录后**默认以球形态出现**（不管上次退出时是条还是隐藏），`--root` 让副本在仓库外也能「启动管理器」。
+不需要管理员权限。卸载：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-floatbar-startup.ps1 -Uninstall
@@ -60,6 +62,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-floatbar-sta
 
 | 参数 | 用途 |
 |---|---|
+| `--ball` | 强制以球形态启动，忽略上次保存的形态（开机自启用） |
+| `--root <path>` | 指定管理器仓库路径（自启副本不在仓库里时用） |
 | `--show` | 启动后直接展开面板（默认是球） |
 | `--pin` | 禁用"面板失焦自动收回球"，方便截图/调试 |
 | `--selftest` | 读一次 `/api/health`、`/api/host`、`/api/projects`，结果写 `%TEMP%\gpi-float-selftest.txt` 后退出 |

@@ -896,6 +896,7 @@ namespace GpiFloat
             _panelPos = saved.PanelPos;
             _mode = saved.Mode;
             if (_mode == UiMode.Panel || _mode == UiMode.Bar) _lastShown = _mode;
+            if (Program.ForceBall) _mode = UiMode.Ball;
 
             Deactivate += delegate
             {
@@ -1684,6 +1685,11 @@ namespace GpiFloat
 
         private static string FindRepoRoot()
         {
+            if (!string.IsNullOrEmpty(Program.RepoRoot))
+            {
+                string given = Program.RepoRoot;
+                if (File.Exists(Path.Combine(given, Path.Combine("src", "index.js")))) return given;
+            }
             string dir = AppDomain.CurrentDomain.BaseDirectory;
             for (int i = 0; i < 5 && !string.IsNullOrEmpty(dir); i++)
             {
@@ -1837,6 +1843,12 @@ namespace GpiFloat
         /** --show：启动后直接展开面板（默认是球） */
         public static bool ShowAtStart;
 
+        /** --ball：强制以球形态启动，忽略上次保存的形态（开机自启用） */
+        public static bool ForceBall;
+
+        /** --root <path>：管理器仓库路径（自启副本不在仓库里时用） */
+        public static string RepoRoot;
+
         /** --pin：禁用"面板失焦自动收回球"（截图/调试用） */
         public static bool Pin;
 
@@ -1855,6 +1867,8 @@ namespace GpiFloat
                 {
                     if (args[i] == "--show") Program.ShowAtStart = true;
                     if (args[i] == "--pin") Program.Pin = true;
+                    if (args[i] == "--ball") Program.ForceBall = true;
+                    if (args[i] == "--root" && i + 1 < args.Length) Program.RepoRoot = args[i + 1];
                     if (args[i] == "--action" && i + 2 < args.Length)
                     {
                         Environment.ExitCode = SelfTest.RunAction(args[i + 1], args[i + 2]);
