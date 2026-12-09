@@ -63,6 +63,8 @@ namespace GpiFloat
         public const int WM_HOTKEY = 0x0312;
         public const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
         public const int DWMWCP_ROUND = 2;
+        public const int DWMWA_BORDER_COLOR = 34;
+        public const int DWMWA_COLOR_NONE = unchecked((int)0xFFFFFFFE);
     }
 
     // ============================================================
@@ -979,6 +981,7 @@ namespace GpiFloat
             {
                 _body.Visible = false;
                 _tip.Hide();
+                // 先复位成正方再设位置：任何迟到的面板布局都不能改这个尺寸
                 Size = new Size(S(BALL_SIZE), S(BALL_SIZE));
                 if (_ballPos.IsEmpty || !IsOnScreen(_ballPos, Size)) _ballPos = DefaultBallPos();
                 Location = _ballPos;
@@ -1303,6 +1306,17 @@ namespace GpiFloat
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
+
+            // 关掉 DWM 的窗口描边：球是圆形 Region，方形边框会在四角露出来
+            try
+            {
+                int none = Native.DWMWA_COLOR_NONE;
+                Native.DwmSetWindowAttribute(Handle, Native.DWMWA_BORDER_COLOR, ref none, sizeof(int));
+            }
+            catch
+            {
+            }
+
             if (!Native.RegisterHotKey(Handle, HOTKEY_ID, Native.MOD_CONTROL | Native.MOD_ALT, (int)Keys.M))
             {
                 Settings.AppendLog("注册热键 Ctrl+Alt+M 失败（可能被其他程序占用）");
@@ -1538,10 +1552,13 @@ namespace GpiFloat
                 _rowById.Remove(id);
             }
 
-            LayoutPanel();
-            int height = PanelHeight();
-            if (Height != height) Height = height;
-            EnsureOnScreen();
+            if (_mode != UiMode.Ball)
+            {
+                LayoutPanel();
+                int height = PanelHeight();
+                if (Height != height) Height = height;
+                EnsureOnScreen();
+            }
         }
 
         // ---------------- 动作 ----------------
