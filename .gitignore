@@ -41,3 +41,6 @@ nohup.out
 
 # 编辑器/智能体工作目录
 .zcode/
+
+# 悬浮条编译产物（源码在 float/，用 floatuild.cmd 生成）
+float/bin/

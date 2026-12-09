@@ -14,7 +14,8 @@
     "mcp": "node src/mcp.js",
     "test": "node scripts/test.mjs",
     "check": "node scripts/check-secrets.mjs",
-    "readme": "node scripts/gen-readmes.mjs"
+    "readme": "node scripts/gen-readmes.mjs",
+    "float:build": "float\\build.cmd"
   },
   "dependencies": {}
 }

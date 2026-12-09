@@ -724,3 +724,18 @@ github_project_initiator/
 - **安全**：MCP 继承本机用户权限；管理器无鉴权，默认只监听 `127.0.0.1`；HTTP 端点没有新增监听端口，但同样能启停真实项目，只接可信编辑器。
 
 配置示例、环境变量与故障排查见 [mcp.md](./mcp.md)。
+
+---
+
+## 13. 悬浮条（Windows 桌面快捷入口）
+
+看板适合"看全貌"，不适合"随手启停一个项目"。悬浮条把这件事压缩成一个热键 + 一次点击。
+
+- **形态**：无边框、置顶、不进任务栏的小面板；平时隐藏，`Ctrl+Alt+M` 呼出，失焦/`Esc` 收起；托盘图标常驻兜底。
+- **技术选型**：单个 `.cs` 用系统自带 `csc.exe` 编成约 30 KB 的 exe（WinForms + .NET Framework 4.x），不引入 Electron、不需要 npm 依赖、不联网。Electron 方案要多 150 MB 且启动慢；PowerShell 方案常驻内存更高、启动约 1 秒；Edge `--app` 方案仍吃 150–300 MB，且置顶要靠额外 Win32 调用。
+- **只做客户端**：状态与动作全部走现有 `/api/projects` 与 `/api/projects/:id/{start,stop,restart}`，后端零改动；运行期状态只有管理器进程自己知道，悬浮条不重复实现探测。
+- **刷新策略**：面板可见时 3 秒轮询，隐藏时完全停轮询；动作完成立即刷新一次，结果写 `%APPDATA%\gpi-float\float.log`。
+- **离线兜底**：管理器未运行时显示红色提示条，并可调用 `scripts/start-manager-hidden.vbs` 拉起。
+- **测试钩子**：`--selftest`（只读验证）与 `--action <id> <action>`（走与按钮相同的动作通道）让这条链路可以无人值守验证，不需要模拟鼠标。
+
+构建与使用说明见 [floatbar.md](./floatbar.md)。
