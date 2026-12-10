@@ -29,6 +29,12 @@ shell.CurrentDirectory = root
 ' 0 = hidden window; True = wait for the cleanup to finish
 shell.Run "cmd /c """ & root & "\stop.bat""", 0, True
 
+' Workspace PostgreSQL (127.0.0.1:5433) belongs to this project: without it the
+' backend cannot serve telemetry/validation endpoints. start-pg.ps1 is
+' idempotent (exits at once when 5433 already listens), so running it on every
+' start is safe. Wait=True so the backend never boots before the DB is up.
+shell.Run "powershell.exe -NoProfile -ExecutionPolicy Bypass -File """ & root & "\scripts\start-pg.ps1""", 0, True
+
 ' 0 = hidden window, False = do not wait (services keep running)
 ' ATH_MANAGED=1 marks the process as manager-owned. backend/main.py warns when
 ' it is absent, because a backend started from a ZCode/terminal session dies
