@@ -109,6 +109,7 @@ namespace GpiFloat
         public const int DWMWA_BORDER_COLOR = 34;
         public const int DWMWA_COLOR_NONE = unchecked((int)0xFFFFFFFE);
         // 非客户区渲染策略：关掉后 DWM 不再给无边框窗口画投影
+        public const int DWMWCP_DONOTROUND = 1;
         public const int DWMWA_NCRENDERING_POLICY = 2;
         public const int DWMNCRP_USEWINDOWSTYLE = 0;
         public const int DWMNCRP_DISABLED = 1;
@@ -1337,11 +1338,15 @@ namespace GpiFloat
                 Native.SetWindowLong(Handle, Native.GWL_EXSTYLE, ex | Native.WS_EX_LAYERED);
                 _layered = true;
             }
-            // 关掉 DWM 的非客户区渲染：否则窗口会在球周围投下一圈方形阴影
+            // 关掉 DWM 的非客户区渲染，并把圆角偏好复位为 DONOTROUND：
+            // 面板模式设置过 DWMWCP_ROUND，如果不复位，DWM 会按"圆角窗口"
+            // 给球画一圈圆角投影，在浅色背景上就是一个明显的白框。
             try
             {
                 int policy = Native.DWMNCRP_DISABLED;
                 Native.DwmSetWindowAttribute(Handle, Native.DWMWA_NCRENDERING_POLICY, ref policy, sizeof(int));
+                int corner = Native.DWMWCP_DONOTROUND;
+                Native.DwmSetWindowAttribute(Handle, Native.DWMWA_WINDOW_CORNER_PREFERENCE, ref corner, sizeof(int));
             }
             catch
             {
