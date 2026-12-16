@@ -20,7 +20,7 @@
 
 import { spawnLineReader } from '../util/exec.js';
 import { createProjectLogger } from '../util/logger.js';
-import { isPortListening, isPidAlive, primaryPortOf, portOwnership, pidOwnership } from './probe.js';
+import { isPortListening, isPidAlive, isProcessRunning, primaryPortOf, portOwnership, pidOwnership } from './probe.js';
 import { pidsOnPort, pidsByImageName, killPids } from './platform.js';
 
 /** 每个项目的运行期内存状态（不落盘，重启管理器即清空） */
@@ -96,6 +96,68 @@ function portsOf(project) {
   if (Array.isArray(project.ports)) for (const p of project.ports) if (Number.isInteger(p)) set.add(p);
   if (Number.isInteger(project.port)) set.add(project.port);
   return [...set];
+}
+
+/**
+ * 无端口项目声明的进程名（stop.imageName + stop.imageNames）。
+ * 桌面程序没有端口可探测，"这些进程出现了"就是它启动成功的唯一实证。
+ *
+ * @param {any} project
+ * @returns {string[]}
+ */
+function readyImagesOf(project) {
+  const { imageName, imageNames } = project.stop ?? {};
+  return [
+    ...(typeof imageName === 'string' && imageName ? [imageName] : []),
+    ...(Array.isArray(imageNames) ? imageNames.filter((n) => typeof n === 'string' && n) : []),
+  ];
+}
+
+/**
+ * 逐个镜像名探测，返回第一个在运行的。
+ *
+ * @param {string[]} images
+ * @returns {Promise<string|null>}
+ */
+async function firstRunningImage(images) {
+  for (const image of images) {
+    if (await isProcessRunning(image)) return image;
+  }
+  return null;
+}
+
+/**
+ * 脚本型启动器：它们只负责把真正的程序拉起来，自身不持有任何状态，杀掉没有损失。
+ * 直达 exe 的项目启动器就是程序本身，不在此列，绝不能在这里杀。
+ */
+const SCRIPT_LAUNCHERS = /^(cmd|wscript|cscript|powershell|pwsh)(\.exe)?$/i;
+
+/**
+ * 启动判失败后，回收还活着的脚本型启动器。
+ *
+ * 卡死的 cmd.exe 不会自己退出，旧逻辑判超时后就把它丢在进程表里——点三次启动
+ * 就留下三个僵尸启动器。只杀启动器本身：它拉起的子进程归项目的停止策略管。
+ * 走 child.kill() 而不是 taskkill，前者用的是进程句柄，不会误伤复用了该 PID 的别的进程。
+ *
+ * @param {any} project
+ * @param {{ pid: number|null, kill: (signal?: NodeJS.Signals) => void }} spawned
+ * @param {ReturnType<typeof createProjectLogger>} projectLog
+ * @returns {Promise<boolean>} 是否确实回收了一个启动器
+ */
+async function reapStuckLauncher(project, spawned, projectLog) {
+  const pid = spawned?.pid;
+  if (!pid || !isPidAlive(pid)) return false;
+  const base = String(project.start?.command ?? '').split(/[\\/]/).pop() ?? '';
+  if (!SCRIPT_LAUNCHERS.test(base)) return false;
+
+  spawned.kill('SIGKILL');
+  const stubborn = await waitForPidsGone([pid], 1500);
+  if (stubborn.length > 0) {
+    projectLog.write(`[warn] 启动器 PID ${pid} 卡住且未回收成功（可能权限不足）`);
+    return false;
+  }
+  projectLog.write(`[warn] 启动器 PID ${pid} 卡住且没有拉起 ${project.name}，已回收`);
+  return true;
 }
 
 /**
@@ -306,6 +368,8 @@ export async function startProject(project) {
   const companions = companionsOf(project);
   const ports = portsOf(project);
   const primary = primaryPortOf(project);
+  // 无端口项目才用进程名判就绪；有端口的项目端口才是唯一实证
+  const readyImages = ports.length === 0 ? readyImagesOf(project) : [];
 
   // 主服务已在运行：不重复拉起，只补齐缺失的伴随服务。
   // 这是"共同启停"的关键路径——主服务在、bot 掉线时点一次启动就能补齐。
@@ -366,6 +430,14 @@ export async function startProject(project) {
       message: companionSummary(`已在运行（端口 ${alreadyOpenPort}）${unverifiedNote}`, ensured),
       pid: rt.pid,
     };
+  }
+
+  // 无端口的桌面程序已经在跑：不重复拉起（单实例程序会白闪一下，多实例程序会开出第二份）
+  const runningImage = readyImages.length > 0 ? await firstRunningImage(readyImages) : null;
+  if (runningImage) {
+    rt.phase = 'running';
+    rt.lastError = null;
+    return { ok: true, message: `已在运行（进程 ${runningImage}）`, pid: rt.pid };
   }
 
   projectLog.write(
@@ -431,6 +503,7 @@ export async function startProject(project) {
   // 日志可能永远不出现（表现为卡片一直"处理中"直到超时），
   // 因此等待期间每 500ms 轮询一次端口，端口一通立即判定就绪。
   let readyHow = null;
+  let lastImageCheck = 0;
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const hit = await Promise.race([readyPromise, sleep(500).then(() => 'tick')]);
@@ -452,8 +525,21 @@ export async function startProject(project) {
         readyHow = `端口 ${openPort} 就绪`;
         break;
       }
+    } else if (readyImages.length > 0) {
+      // 声明了进程名的桌面程序以"进程出现"为准，比"启动器退出"可靠：
+      // start "" app.exe 这类启动器不等程序初始化就退出，程序秒退时只看启动器会误报成功。
+      // tasklist 一次要上百毫秒，按 1 秒节流。
+      if (Date.now() - lastImageCheck >= 1000) {
+        lastImageCheck = Date.now();
+        const seen = await firstRunningImage(readyImages);
+        if (seen) {
+          projectLog.write(`[info] 进程 ${seen} 已出现，判定为启动成功`);
+          readyHow = `进程 ${seen} 已出现`;
+          break;
+        }
+      }
     } else if (rt.launcherExited) {
-      // 无端口项目（桌面程序、CLI）无法用端口验证，只能信任"启动器正常退出"
+      // 无端口也没声明进程名的项目（CLI）无法验证，只能信任"启动器正常退出"
       projectLog.write('[info] 启动器已退出且无端口可探测，判定为启动成功');
       readyHow = '启动器已退出';
       break;
@@ -462,9 +548,25 @@ export async function startProject(project) {
 
   if (!readyHow) {
     rt.phase = 'failed';
-    rt.lastError = rt.launcherExited
-      ? '启动器已退出，但服务端口未就绪'
-      : `启动超时（${timeoutMs}ms）且端口未就绪`;
+    if (readyImages.length > 0) {
+      const names = readyImages.join(' / ');
+      rt.lastError = rt.launcherExited
+        ? `启动器已退出，但未检测到进程 ${names}（程序可能启动后立即退出）`
+        : `启动超时（${timeoutMs}ms）：未检测到进程 ${names}`;
+    } else {
+      rt.lastError = rt.launcherExited
+        ? '启动器已退出，但服务端口未就绪'
+        : `启动超时（${timeoutMs}ms）且端口未就绪`;
+    }
+    // 声明了进程名却一个都没出现，说明还活着的脚本型启动器确实没拉起任何东西：
+    // 卡死的 cmd.exe 不会自己退出，不回收的话点三次启动就留下三个僵尸。
+    // 有端口的项目、没声明进程名的项目都不动——前者可能只是启动慢，后者无从证明失败。
+    if (readyImages.length > 0 && !rt.launcherExited) {
+      if (await reapStuckLauncher(project, spawned, projectLog)) {
+        rt.pid = null;
+        rt.lastError += '，已回收卡死的启动器';
+      }
+    }
     projectLog.write(`[error] ${rt.lastError}`);
     return { ok: false, message: rt.lastError };
   }

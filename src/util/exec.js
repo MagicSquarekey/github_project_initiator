@@ -77,6 +77,68 @@ export function execPowershell(script, options = {}) {
 }
 
 /**
+ * 判断 spawn cmd.exe 时是否需要改用原样命令行（windowsVerbatimArguments）。
+ *
+ * 只在"命令是 cmd.exe，且某个参数元素同时含空白和引号"时为真——那是把一整段
+ * cmd 命令行写进了一个数组元素（如 "start \"\" \"C:\\app\\app.exe\""）。其余情况
+ * 一律保持 Node 默认的参数转义，行为与以前逐字节一致。
+ *
+ * @param {string} file
+ * @param {string[]} args
+ * @returns {boolean}
+ */
+export function needsCmdVerbatim(file, args) {
+  if (process.platform !== 'win32') return false;
+  const base = String(file).split(/[\\/]/).pop() ?? '';
+  if (!/^cmd(\.exe)?$/i.test(base)) return false;
+  return args.some((arg) => /["]/.test(String(arg)) && /[ \t]/.test(String(arg)));
+}
+
+/**
+ * 把 args 拼成给 cmd.exe 的原样命令行。
+ *
+ * - 含空白且含引号的元素：视为 cmd 语法片段，原样输出；
+ * - 其余元素沿用 Node(libuv) 在 Windows 上的转义规则，保证没踩坑的参数不受影响。
+ *
+ * @param {string[]} args
+ * @returns {string}
+ */
+export function buildCmdCommandLine(args) {
+  return args.map(quoteWindowsArg).join(' ');
+}
+
+/**
+ * 单个参数的 Windows 转义（与 libuv 的 quote_cmd_arg 一致，即 MSVCRT 规则）：
+ * 不含空白和引号时原样输出；否则整体加引号，引号前的反斜杠加倍再转义引号。
+ *
+ * @param {string} arg
+ * @returns {string}
+ */
+function quoteWindowsArg(arg) {
+  const s = String(arg);
+  // 带空白又带引号：是写给 cmd 看的命令行片段，不能转义
+  if (/[ \t]/.test(s) && s.includes('"')) return s;
+  if (s === '') return '""';
+  if (!/[ \t"]/.test(s)) return s;
+
+  let out = '"';
+  let backslashes = 0;
+  for (const ch of s) {
+    if (ch === '\\') {
+      backslashes += 1;
+      continue;
+    }
+    if (ch === '"') {
+      out += '\\'.repeat(backslashes * 2 + 1) + '"';
+    } else {
+      out += '\\'.repeat(backslashes) + ch;
+    }
+    backslashes = 0;
+  }
+  return `${out}${'\\'.repeat(backslashes * 2)}"`;
+}
+
+/**
  * 派生一个不阻塞当前进程的子进程，stdout/stderr 以行缓冲回调。
  *
  * 与 exec 的区别：这个用于需要长时间存活或边跑边收输出的场景。
@@ -89,7 +151,13 @@ export function execPowershell(script, options = {}) {
 export function spawnLineReader(file, args, handlers = {}) {
   const { cwd, env, onStdout, onStderr, onExit, onError, detached = false } = handlers;
 
-  const child = spawn(file, args, {
+  // cmd.exe 的内置命令（start / cd / call…）自己解析引号，不认 Node 转义出来的 \"：
+  // registry 里写 ["/c", "start \"\" \"C:\\app\\app.exe\""] 本意是 start "" "C:\app\app.exe"，
+  // 经 Node 转义后变成 start \"\" \"C:\app\app.exe\"，cmd 会永久卡住、一个子进程都不拉起
+  // （Magpie 启动超时的根因）。只要参数里有"带引号的命令行片段"，就改用原样命令行。
+  const verbatim = needsCmdVerbatim(file, args);
+
+  const child = spawn(file, verbatim ? [buildCmdCommandLine(args)] : args, {
     cwd,
     env,
     detached,
@@ -97,6 +165,7 @@ export function spawnLineReader(file, args, handlers = {}) {
     stdio: ['ignore', 'pipe', 'pipe'],
     // 让 .cmd/.bat 能被 cmd.exe 之外的方式调用时也能找到
     shell: false,
+    windowsVerbatimArguments: verbatim,
   });
 
   let outBuf = '';
