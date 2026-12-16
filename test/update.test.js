@@ -12,7 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { extractZip } from '../src/core/zip.js';
 import { isPreserved, globMatch, applyOverlay, restoreBackup, replaceBinary } from '../src/core/release.js';
-import { updateProject } from '../src/core/update.js';
+import { updateProject, compareVersions } from '../src/core/update.js';
 import { detectVersion, clearVersionCache } from '../src/core/version.js';
 
 /** top/hello.txt + top/sub/world.txt 的 deflate zip */
@@ -179,4 +179,68 @@ test('release overlay 下载、覆盖、保留并记录版本', async (t) => {
 
   clearVersionCache();
   assert.equal(await detectVersion(project), '1.2.4');
+});
+
+test('compareVersions：按点分段数值比较，结构不同返回 null', () => {
+  assert.equal(compareVersions('2026.12.16.1908', '2026.12.16.1225'), 1);
+  assert.equal(compareVersions('v1.2.4', '1.2.4'), 0);
+  assert.equal(compareVersions('0.5.3', '0.5.10'), -1);
+  assert.equal(compareVersions('1.0.0-beta', '1.0.0'), null);
+  assert.equal(compareVersions('', '1.0.0'), null);
+});
+
+test('release：本地版本比 Release 新时不降级', async (t) => {
+  const dir = tmp(t);
+  process.env.GPI_VERSIONS_FILE = path.join(tmp(t), 'versions.json');
+  process.env.GPI_BACKUP_DIR = tmp(t);
+
+  const originalFetch = globalThis.fetch;
+  const zipBuf = Buffer.from(ZIP_B64, 'base64');
+  const release = {
+    tag_name: 'v1.2.4',
+    assets: [{ name: 'demo-windows-amd64.zip', browser_download_url: 'https://example.test/demo.zip' }],
+  };
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('api.github.com')) {
+      return new Response(JSON.stringify(release), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    if (String(url).includes('demo.zip')) return new Response(zipBuf, { status: 200 });
+    return new Response('not found', { status: 404 });
+  };
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+    delete process.env.GPI_VERSIONS_FILE;
+    delete process.env.GPI_BACKUP_DIR;
+  });
+
+  fs.writeFileSync(path.join(dir, 'VERSION'), '2026.12.16.1908\n');
+  fs.writeFileSync(path.join(dir, 'hello.txt'), 'old');
+
+  const project = {
+    id: 'rel-newer',
+    name: 'RelNewer',
+    path: dir,
+    kind: 'cli-tool',
+    start: { command: null, args: [] },
+    stop: { strategy: 'none' },
+    update: {
+      strategy: 'release',
+      repo: 'test/demo',
+      mode: 'overlay',
+      asset: 'demo-*.zip',
+      stripComponents: 1,
+      stopBefore: false,
+      startAfter: false,
+    },
+  };
+
+  clearVersionCache();
+  const r = await updateProject(project);
+  assert.equal(r.ok, true, r.message);
+  assert.equal(r.alreadyUpToDate, true);
+  assert.match(r.message, /比最新 Release/);
+  assert.equal(fs.readFileSync(path.join(dir, 'hello.txt'), 'utf8'), 'old');
 });

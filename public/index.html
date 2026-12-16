@@ -564,6 +564,7 @@ const I18N = {
     confirmStopAll: '将停止所有正在运行的项目（包括非本管理器启动的），确定？',
     confirmStartAll: '将启动所有未运行且可启动的项目，确定？',
     updating: '批量更新中，请稍候…',
+    updateRunning: (n) => `正在更新 ${n}…（可能需要 1 分钟，请勿关闭页面）`, updatingShort: '更新中…',
     updateDone: (ok, total, failed) => `批量更新完成：成功 ${ok}/${total}` + (failed ? `；失败：${failed}` : ''),
     startDone: '全部启动完成', stopDone: '全部停止完成',
     noneToAct: '没有需要操作的项目',
@@ -672,6 +673,7 @@ const I18N = {
     confirmStopAll: 'This stops every running project (including ones not started by this manager). Continue?',
     confirmStartAll: 'This starts every stopped and startable project. Continue?',
     updating: 'Updating all projects, please wait…',
+    updateRunning: (n) => `Updating ${n}… (may take about a minute, keep this page open)`, updatingShort: 'Updating…',
     updateDone: (ok, total, failed) => `Update done: ${ok}/${total} succeeded` + (failed ? `; failed: ${failed}` : ''),
     startDone: 'Start all done', stopDone: 'Stop all done',
     noneToAct: 'Nothing to do',
@@ -1033,7 +1035,8 @@ function actionsHtml(p) {
       b.push(`<button data-act="start" data-id="${esc(p.id)}" class="primary" ${dis}>${esc(t('start'))}</button>`);
     }
     if (p.updatable) {
-      const label = p.git.behind > 0 ? `${t('update')} ↓${p.git.behind}` : t('update');
+      const label = busy.has(p.id) ? t('updatingShort')
+        : p.git.behind > 0 ? `${t('update')} ↓${p.git.behind}` : t('update');
       b.push(`<button data-act="update" data-id="${esc(p.id)}" ${dis}>${esc(label)}</button>`);
     } else {
       b.push(`<button data-act="update" data-id="${esc(p.id)}" ${dis} title="${esc(p.notes || '')}">${esc(t('manualUpdate'))}</button>`);
@@ -1108,6 +1111,10 @@ async function refresh() {
 
 async function act(action, id) {
   busy.add(id); errors.delete(id); render_now();
+  if (action === 'update') {
+    const p = snapshot.get(id)?.project;
+    showToast(t('updateRunning', p?.name ?? id), true, 180000);
+  }
   try {
     const res = await fetch(`${API}/api/projects/${encodeURIComponent(id)}/${action}`, { method: 'POST' });
     const data = await res.json();

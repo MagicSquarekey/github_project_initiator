@@ -102,6 +102,35 @@ function versionsEqual(a, b) {
   return norm(a) === norm(b);
 }
 
+/**
+ * 按点分段的版本比较（数字段按数值，非数字段按字符串）。
+ *
+ * @param {string} a
+ * @param {string} b
+ * @returns {number|null} 1 = a>b，-1 = a<b，0 = 相等；无法比较时返回 null
+ */
+export function compareVersions(a, b) {
+  const norm = (v) => String(v).trim().replace(/^v/i, '').split(/[.\-_+]/).filter(Boolean);
+  const pa = norm(a);
+  const pb = norm(b);
+  if (!pa.length || !pb.length) return null;
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const x = pa[i] ?? '0';
+    const y = pb[i] ?? '0';
+    const nx = /^\d+$/.test(x);
+    const ny = /^\d+$/.test(y);
+    if (nx && ny) {
+      const d = Number(x) - Number(y);
+      if (d !== 0) return d > 0 ? 1 : -1;
+    } else if (x !== y) {
+      // 非纯数字段结构不同（如 1.0.0-beta），无法可靠比较
+      return null;
+    }
+  }
+  return 0;
+}
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** pip/覆盖安装遇到文件被占用时的典型报错（WinError 32 / EBUSY）。 */
@@ -192,6 +221,16 @@ async function updateByRelease(project) {
 
     if (current && versionsEqual(current, toVersion)) {
       return { ok: true, message: `已是最新（${current}）`, alreadyUpToDate: true, toVersion };
+    }
+
+    // 本地版本比最新 Release 还新（例如从 main 自行构建）：不降级
+    if (current && compareVersions(current, toVersion) === 1) {
+      return {
+        ok: true,
+        message: `本地版本 ${current} 比最新 Release ${toVersion} 还新，跳过更新`,
+        alreadyUpToDate: true,
+        toVersion,
+      };
     }
 
     let asset;
